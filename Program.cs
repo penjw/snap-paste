@@ -851,17 +851,112 @@ namespace SnapPaste
         }
     }
 
+    // 框选时跟随光标的放大镜：从「弹遮罩之前」抓的桌面位图里取真实像素，
+    // 放大后画在自己的小窗上（遮罩窗是半透明分层窗口，画在它身上会被一起压暗）
+    class MagnifierForm : Form
+    {
+        Bitmap desk;
+        Point hot;          // 光标在桌面上的绝对坐标
+        int cell;
+        int zoom;
+        Rectangle virt;
+
+        public const int FOOT = 20;   // 底部坐标条高度
+
+        public MagnifierForm(Bitmap deskShot, Rectangle virtualRect, int cellPx, int zoomFactor)
+        {
+            desk = deskShot;
+            virt = virtualRect;
+            cell = cellPx;
+            zoom = zoomFactor;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            DoubleBuffered = true;
+            Size = new Size(cell * zoom, cell * zoom + FOOT);
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE，不抢焦点
+                cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW，不进任务栏和 Alt+Tab
+                return cp;
+            }
+        }
+
+        public void SetHot(Point abs)
+        {
+            hot = abs;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Color.FromArgb(26, 26, 26));
+            if (desk != null)
+            {
+                int sx = hot.X - virt.Left - cell / 2;
+                int sy = hot.Y - virt.Top - cell / 2;
+                if (desk.Width >= cell && desk.Height >= cell)
+                {
+                    // 贴边时把取样区夹回画面内，放大镜里就不会出现空白
+                    sx = Math.Max(0, Math.Min(sx, desk.Width - cell));
+                    sy = Math.Max(0, Math.Min(sy, desk.Height - cell));
+                    Rectangle src = new Rectangle(sx, sy, cell, cell);
+                    Rectangle dst = new Rectangle(0, 0, cell * zoom, cell * zoom);
+                    g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                    g.DrawImage(desk, dst, src, GraphicsUnit.Pixel);
+                    int cx = dst.Width / 2 - zoom / 2;
+                    int cy = dst.Height / 2 - zoom / 2;
+                    using (Pen p2 = new Pen(Color.FromArgb(235, 255, 40, 40), 1))
+                        g.DrawRectangle(p2, cx, cy, zoom, zoom);
+                }
+                using (Pen p = new Pen(Color.FromArgb(255, 0, 153, 255), 1.6f))
+                    g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+            }
+            using (Font f = new Font("Consolas", 8f))
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(210, 210, 210)))
+            {
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                g.DrawString(hot.X + ", " + hot.Y, f, b, 4, cell * zoom + 3);
+            }
+        }
+    }
+
     class SnipOverlay : Form
     {
         Rectangle vs;
         Point p0;
+        Point cur;
         bool dragging;
         Rectangle sel;
+        Bitmap desk;
+        MagnifierForm mag;
+        const int MAG_CELL = 21;   // 取 21×21 像素
+        const int MAG_ZOOM = 6;    // 放大 6 倍
+        const int MAG_GAP = 18;
         public bool Cancelled = true;
         public Rectangle Result;
 
         public SnipOverlay()
+            : this(null)
         {
+        }
+
+        public SnipOverlay(Bitmap deskShot)
+        {
+            desk = deskShot;
             vs = SystemInformation.VirtualScreen;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -886,6 +981,45 @@ namespace SnapPaste
             if (old != null) old.Dispose();
         }
 
+        // 放大镜跟着光标走，并自动躲开屏幕边缘
+        void UpdateMagnifier()
+        {
+            if (desk == null || !dragging) return;
+            if (mag == null || mag.IsDisposed)
+            {
+                mag = new MagnifierForm(desk, vs, MAG_CELL, MAG_ZOOM);
+                mag.Show(this);
+            }
+            if (!mag.Visible) mag.Show(this);
+            int w = MAG_CELL * MAG_ZOOM;
+            int h = MAG_CELL * MAG_ZOOM + MagnifierForm.FOOT;
+            int x = cur.X + MAG_GAP;
+            int y = cur.Y + MAG_GAP;
+            if (x + w > vs.Width) x = cur.X - MAG_GAP - w;
+            if (y + h > vs.Height) y = cur.Y - MAG_GAP - h;
+            if (x < 0) x = 0;
+            if (y < 0) y = 0;
+            mag.Location = new Point(vs.Left + x, vs.Top + y);
+            mag.SetHot(new Point(vs.Left + cur.X, vs.Top + cur.Y));
+            mag.BringToFront();
+        }
+
+        void HideMagnifier()
+        {
+            if (mag != null && !mag.IsDisposed && mag.Visible) mag.Hide();
+        }
+
+        // 根据起点与当前终点重算选区，同步遮罩洞与放大镜
+        void RecalcSel()
+        {
+            sel = Rectangle.FromLTRB(
+                Math.Min(p0.X, cur.X), Math.Min(p0.Y, cur.Y),
+                Math.Max(p0.X, cur.X), Math.Max(p0.Y, cur.Y));
+            ApplyHole();
+            UpdateMagnifier();
+            Invalidate();
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             if (e.Button == MouseButtons.Right)
@@ -896,25 +1030,24 @@ namespace SnapPaste
             }
             if (e.Button != MouseButtons.Left) return;
             p0 = e.Location;
+            cur = e.Location;
             dragging = true;
             sel = Rectangle.Empty;
+            UpdateMagnifier();
             Invalidate();
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             if (!dragging) return;
-            sel = Rectangle.FromLTRB(
-                Math.Min(p0.X, e.X), Math.Min(p0.Y, e.Y),
-                Math.Max(p0.X, e.X), Math.Max(p0.Y, e.Y));
-            ApplyHole();
-            Invalidate();
+            cur = e.Location;
+            RecalcSel();
         }
 
-        protected override void OnMouseUp(MouseEventArgs e)
+        void Finish()
         {
-            if (!dragging) return;
             dragging = false;
+            HideMagnifier();
             if (sel.Width < 4 || sel.Height < 4)
             {
                 Cancelled = true;
@@ -927,14 +1060,51 @@ namespace SnapPaste
             Close();
         }
 
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (!dragging) return;
+            Finish();
+        }
+
         protected override void OnKeyDown(KeyEventArgs e)
         {
             if (e.KeyCode == Keys.Escape)
             {
                 Cancelled = true;
                 Close();
+                return;
+            }
+            if (dragging)
+            {
+                // 拖到差不多时手不用抬，方向键把终点挪 1 像素（按住 Shift 挪 10 像素）
+                int step = e.Shift ? 10 : 1;
+                bool moved = true;
+                if (e.KeyCode == Keys.Left) cur.X -= step;
+                else if (e.KeyCode == Keys.Right) cur.X += step;
+                else if (e.KeyCode == Keys.Up) cur.Y -= step;
+                else if (e.KeyCode == Keys.Down) cur.Y += step;
+                else moved = false;
+                if (moved)
+                {
+                    cur.X = Math.Max(0, Math.Min(vs.Width - 1, cur.X));
+                    cur.Y = Math.Max(0, Math.Min(vs.Height - 1, cur.Y));
+                    RecalcSel();
+                    e.Handled = true;
+                    return;
+                }
+                if (e.KeyCode == Keys.Enter)
+                {
+                    Finish();
+                    return;
+                }
             }
             base.OnKeyDown(e);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (mag != null && !mag.IsDisposed) mag.Close();
+            base.OnFormClosed(e);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -2641,6 +2811,7 @@ namespace SnapPaste
         }
 
         List<Btn> btns = new List<Btn>();
+        public int ButtonCount { get { return btns.Count; } }
         List<Rectangle> widthDots = new List<Rectangle>();
         List<Rectangle> swatches = new List<Rectangle>();
         int[] widths = new int[] { 2, 4, 7 };
@@ -2690,6 +2861,8 @@ namespace SnapPaste
             btns.Add(new Btn { Kind = "undo", Rect = new Rectangle(x, 7, BTN, BTN) });
             x += BTN;
             btns.Add(new Btn { Kind = "saveas", Rect = new Rectangle(x, 7, BTN, BTN) });
+            x += BTN;
+            btns.Add(new Btn { Kind = "pin", Rect = new Rectangle(x, 7, BTN, BTN) });
             x += BTN;
             x += 6;
             btns.Add(new Btn { Kind = "sep", Rect = new Rectangle(x, 14, 1, 26) });
@@ -2953,6 +3126,19 @@ namespace SnapPaste
                         g.DrawLine(pen, r.X + 13, r.Y + 9, r.X + 9, r.Y + 13);
                         g.DrawLine(pen, r.X + 3, r.Y + 16, r.X + 16, r.Y + 16);
                         break;
+                    case "pin":
+                        // 图钉：钉帽横条 + 钉身实心三角 + 针尖
+                        g.DrawLine(pen, r.X + 5, r.Y + 3, r.X + 16, r.Y + 3);
+                        using (SolidBrush pb = new SolidBrush(c))
+                        {
+                            g.FillPolygon(pb, new PointF[] {
+                                new PointF(r.X + 6.5f, r.Y + 5),
+                                new PointF(r.X + 14.5f, r.Y + 5),
+                                new PointF(r.X + 10.5f, r.Y + 11)
+                            });
+                        }
+                        g.DrawLine(pen, r.X + 10.5f, r.Y + 11, r.X + 10.5f, r.Y + 18);
+                        break;
                     case "close":
                         g.DrawLine(pen, r.X + 5, r.Y + 5, r.X + 15, r.Y + 15);
                         g.DrawLine(pen, r.X + 15, r.Y + 5, r.X + 5, r.Y + 15);
@@ -3082,6 +3268,9 @@ namespace SnapPaste
                 case "saveas":
                     owner.SaveAs();
                     break;
+                case "pin":
+                    owner.DoPin();
+                    break;
                 case "close":
                     owner.CancelAndClose();
                     break;
@@ -3100,6 +3289,161 @@ namespace SnapPaste
         }
     }
 
+    // 贴图：把当前截图钉在屏幕上，可拖动、滚轮缩放、右键菜单、双击关闭
+    class PinForm : Form
+    {
+        Bitmap img;
+        float scale = 1f;
+        bool dragging;
+        Point grab;
+
+        public PinForm(Bitmap image)
+        {
+            img = image;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            BackColor = Color.FromArgb(24, 24, 24);
+            DoubleBuffered = true;
+            KeyPreview = true;
+            Cursor = Cursors.SizeAll;
+
+            float fit = 1f;
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            if (img.Width > wa.Width * 0.8f || img.Height > wa.Height * 0.8f)
+            {
+                float fx = (float)(wa.Width * 0.8 / img.Width);
+                float fy = (float)(wa.Height * 0.8 / img.Height);
+                fit = Math.Min(fx, fy);
+            }
+            SetScale(fit);
+            Location = new Point(wa.Left + (wa.Width - Width) / 2,
+                                 wa.Top + Math.Max(24, (wa.Height - Height) / 3));
+            TrayContext.Log("pin created: " + img.Width + "x" + img.Height + " scale=" + scale.ToString("0.00"));
+        }
+
+        void SetScale(float s)
+        {
+            s = Math.Max(0.15f, Math.Min(4f, s));
+            scale = s;
+            int w = Math.Max(24, (int)Math.Round(img.Width * (double)scale));
+            int h = Math.Max(24, (int)Math.Round(img.Height * (double)scale));
+            ClientSize = new Size(w, h);
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            if (img != null)
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(img, new Rectangle(0, 0, ClientSize.Width, ClientSize.Height));
+            }
+            using (Pen p = new Pen(Color.FromArgb(0, 184, 110), 1.5f))
+                g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right)
+            {
+                ShowMenu();
+                return;
+            }
+            if (e.Button != MouseButtons.Left) return;
+            dragging = true;
+            grab = e.Location;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (!dragging) return;
+            Point sp = Cursor.Position;
+            Location = new Point(sp.X - grab.X, sp.Y - grab.Y);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            dragging = false;
+        }
+
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) Close();
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            float f = e.Delta > 0 ? 1.12f : 1f / 1.12f;
+            float ns = Math.Max(0.15f, Math.Min(4f, scale * f));
+            if (ns == scale) return;
+            float ix = e.X / scale;
+            float iy = e.Y / scale;
+            Point sp = PointToScreen(new Point(e.X, e.Y));
+            SetScale(ns);
+            // 以鼠标所在位置为锚，缩放后光标下还是同一像素
+            Location = new Point((int)Math.Round(sp.X - ix * scale), (int)Math.Round(sp.Y - iy * scale));
+        }
+
+        void ShowMenu()
+        {
+            ContextMenuStrip m = new ContextMenuStrip();
+            m.Items.Add(new ToolStripMenuItem("复制图片", null, delegate { CopyImage(); }));
+            m.Items.Add(new ToolStripMenuItem("另存为…", null, delegate { SaveAsFile(); }));
+            m.Items.Add(new ToolStripMenuItem("缩放到 100%", null, delegate { SetScale(1f); }));
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add(new ToolStripMenuItem("取消贴图", null, delegate { Close(); }));
+            m.Show(Cursor.Position);
+        }
+
+        void CopyImage()
+        {
+            try { Clipboard.SetImage(new Bitmap(img)); }
+            catch (Exception ex) { TrayContext.Log("pin copy failed: " + ex.Message); }
+        }
+
+        void SaveAsFile()
+        {
+            try
+            {
+                using (SaveFileDialog dlg = new SaveFileDialog())
+                {
+                    dlg.Title = "贴图另存为";
+                    dlg.Filter = "PNG 图片|*.png|JPEG 图片|*.jpg|位图|*.bmp";
+                    dlg.FileName = DateTime.Now.ToString("截图_yyyyMMdd_HHmmss") + ".png";
+                    if (dlg.ShowDialog(this) == DialogResult.OK)
+                    {
+                        using (Bitmap copy = new Bitmap(img))
+                            EditorForm.SaveBitmapTo(copy, dlg.FileName);
+                        History.Record(dlg.FileName);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "保存失败：" + ex.Message, "截图快存", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape) { Close(); return; }
+            if (e.Control && e.KeyCode == Keys.C) { CopyImage(); return; }
+            if (e.Control && e.KeyCode == Keys.S) { SaveAsFile(); return; }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (img != null) { img.Dispose(); img = null; }
+            base.OnFormClosing(e);
+        }
+    }
+
     class EditorForm : Form
     {
         CanvasBox canvas;
@@ -3107,12 +3451,20 @@ namespace SnapPaste
         DimMaskForm mask;
         Rectangle screenRect;
         bool scrollBusy;
+        bool withMask = true;
 
         public bool Cancelled = true;
         public Bitmap Output;
 
         public EditorForm(Bitmap img, Rectangle screenRect)
+            : this(img, screenRect, true)
         {
+        }
+
+        // withMask=false：从历史记录里重新打开的图，本来就贴在屏幕上，不需要再压遮罩
+        public EditorForm(Bitmap img, Rectangle screenRect, bool withMask)
+        {
+            this.withMask = withMask;
             this.screenRect = screenRect;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -3126,7 +3478,7 @@ namespace SnapPaste
             canvas.Location = new Point(0, 0);
             Controls.Add(canvas);
             canvas.Tool = Tool.Rect;
-            mask = new DimMaskForm(screenRect);
+            mask = withMask ? new DimMaskForm(screenRect) : null;
             FitToScreen();
         }
 
@@ -3270,6 +3622,7 @@ namespace SnapPaste
                             {
                                 SaveBitmapTo(outp, dlg.FileName);
                             }
+                            History.Record(dlg.FileName);
                         }
                         catch (Exception ex)
                         {
@@ -3317,6 +3670,12 @@ namespace SnapPaste
         public void DoScrollCapture()
         {
             if (scrollBusy) return;
+            if (screenRect.Width < 20 || screenRect.Height < 20)
+            {
+                MessageBox.Show("这张图是从历史记录重新打开的，已经不在屏幕上，没法再做滚动截图。\r\n\r\n要拼长图请重新框选屏幕上正在滚动的那个区域。",
+                    "截图快存", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             scrollBusy = true;
             canvas.CommitText();
             try
@@ -3381,6 +3740,19 @@ namespace SnapPaste
             Close();
         }
 
+        // 贴图：把当前（含标注）的画面钉到屏幕上，不落地文件
+        public void DoPin()
+        {
+            if (canvas == null || canvas.Image == null) return;
+            canvas.CommitText();
+            Bitmap shot = canvas.Render();
+            PinForm pin = new PinForm(shot);
+            pin.Show();
+            pin.Activate();
+            Cancelled = true;   // 贴图不保存文件，保持「未保存」状态
+            Close();
+        }
+
         public void CancelAndClose()
         {
             Cancelled = true;
@@ -3418,9 +3790,13 @@ namespace SnapPaste
         public static Rectangle SelectRegion()
         {
             Rectangle vs = SystemInformation.VirtualScreen;
-            Rectangle result;
+            Rectangle result = Rectangle.Empty;
             bool ok = false;
-            using (SnipOverlay f = new SnipOverlay())
+            // 放大镜要有真实像素可用：先把整块桌面抓下来，再弹半透明遮罩（否则抓到的是压暗后的画面）
+            Bitmap desk = null;
+            try { desk = CaptureRect(vs); }
+            catch (Exception ex) { TrayContext.Log("desk pre-capture failed: " + ex.Message); }
+            using (SnipOverlay f = new SnipOverlay(desk))
             {
                 f.ShowDialog();
                 if (!f.Cancelled)
@@ -3433,6 +3809,7 @@ namespace SnapPaste
                     result = Rectangle.Empty;
                 }
             }
+            if (desk != null) desk.Dispose();
             if (!ok) return Rectangle.Empty;
             return new Rectangle(vs.Left + result.X, vs.Top + result.Y, result.Width, result.Height);
         }
@@ -3450,6 +3827,7 @@ namespace SnapPaste
                 n++;
             }
             EditorForm.SaveBitmapTo(bmp, path);
+            History.Record(path);
             return path;
         }
 
@@ -3981,6 +4359,84 @@ namespace SnapPaste
         }
     }
 
+    // 截图历史：记最近保存的 20 个文件路径，存在 config.ini 旁边的 history.txt
+    static class History
+    {
+        static string dir;
+        public const int Max = 20;
+
+        public static void Init(string cfgPath)
+        {
+            try
+            {
+                dir = Path.GetDirectoryName(Path.GetFullPath(cfgPath));
+            }
+            catch
+            {
+                dir = AppDomain.CurrentDomain.BaseDirectory;
+            }
+            if (dir == null || dir.Length == 0) dir = AppDomain.CurrentDomain.BaseDirectory;
+        }
+
+        static string FilePath
+        {
+            get { return Path.Combine(dir, "history.txt"); }
+        }
+
+        public static List<string> Load()
+        {
+            List<string> list = new List<string>();
+            try
+            {
+                if (dir == null || !File.Exists(FilePath)) return list;
+                string[] lines = File.ReadAllLines(FilePath, Encoding.UTF8);
+                foreach (string raw in lines)
+                {
+                    string p = raw.Trim();
+                    if (p.Length == 0) continue;
+                    if (!File.Exists(p)) continue;   // 文件被删了就不再列出来
+                    bool dup = false;
+                    for (int i = 0; i < list.Count; i++)
+                        if (string.Equals(list[i], p, StringComparison.OrdinalIgnoreCase)) { dup = true; break; }
+                    if (dup) continue;
+                    list.Add(p);
+                    if (list.Count >= Max) break;
+                }
+            }
+            catch (Exception ex) { TrayContext.Log("history load failed: " + ex.Message); }
+            return list;
+        }
+
+        public static void Record(string path)
+        {
+            try
+            {
+                if (dir == null || path == null || path.Trim().Length == 0) return;
+                string full;
+                try { full = Path.GetFullPath(path); }
+                catch { full = path; }
+                List<string> list = Load();
+                for (int i = list.Count - 1; i >= 0; i--)
+                    if (string.Equals(list[i], full, StringComparison.OrdinalIgnoreCase)) list.RemoveAt(i);
+                list.Insert(0, full);
+                while (list.Count > Max) list.RemoveAt(list.Count - 1);
+                StringBuilder sb = new StringBuilder();
+                foreach (string p in list) sb.AppendLine(p);
+                File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
+            }
+            catch (Exception ex) { TrayContext.Log("history record failed: " + ex.Message); }
+        }
+
+        public static void Clear()
+        {
+            try
+            {
+                if (dir != null && File.Exists(FilePath)) File.Delete(FilePath);
+            }
+            catch (Exception ex) { TrayContext.Log("history clear failed: " + ex.Message); }
+        }
+    }
+
     class TrayContext : ApplicationContext
     {
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -3994,6 +4450,7 @@ namespace SnapPaste
         ToolStripMenuItem miShot;
         ToolStripMenuItem miClip;
         ToolStripMenuItem miStartup;
+        ToolStripMenuItem miHistory;
         bool busy;
         Bitmap clipKeepAlive;
 
@@ -4001,6 +4458,7 @@ namespace SnapPaste
         {
             this.cfgPath = cfgPath;
             this.cfg = Config.Load(cfgPath);
+            History.Init(cfgPath);
 
             icon = BuildIcon();
             ni = new NotifyIcon();
@@ -4019,6 +4477,8 @@ namespace SnapPaste
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(miShot);
             menu.Items.Add(miClip);
+            miHistory = new ToolStripMenuItem("最近截图");
+            menu.Items.Add(miHistory);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(new ToolStripMenuItem("打开保存文件夹", null, delegate { OpenFolder(); }));
             menu.Items.Add(new ToolStripSeparator());
@@ -4029,6 +4489,8 @@ namespace SnapPaste
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(new ToolStripMenuItem("退出", null, delegate { Quit(); }));
 
+            // 菜单每次弹出时按磁盘上的记录重建，删掉文件或别处新存的图都能反映出来
+            menu.Opening += delegate { RebuildHistoryMenu(); };
             ni.ContextMenuStrip = menu;
             StringBuilder mb = new StringBuilder();
             foreach (ToolStripItem it in menu.Items)
@@ -4201,6 +4663,77 @@ namespace SnapPaste
             }
             finally
             {
+                busy = false;
+            }
+        }
+
+        void RebuildHistoryMenu()
+        {
+            if (miHistory == null) return;
+            miHistory.DropDownItems.Clear();
+            List<string> list = History.Load();
+            if (list.Count == 0)
+            {
+                ToolStripMenuItem empty = new ToolStripMenuItem("（还没有截图记录）");
+                empty.Enabled = false;
+                miHistory.DropDownItems.Add(empty);
+                return;
+            }
+            for (int i = 0; i < list.Count; i++)
+            {
+                string p = list[i];
+                string label = Path.GetFileName(p);
+                try { label = (i + 1) + ". " + label + "   " + File.GetLastWriteTime(p).ToString("MM-dd HH:mm"); }
+                catch { }
+                ToolStripMenuItem it = new ToolStripMenuItem(label, null, delegate { OpenFromHistory(p); });
+                it.ToolTipText = p;
+                miHistory.DropDownItems.Add(it);
+            }
+            miHistory.DropDownItems.Add(new ToolStripSeparator());
+            miHistory.DropDownItems.Add(new ToolStripMenuItem("清空记录", null, delegate { History.Clear(); }));
+        }
+
+        // 从历史记录重新打开：直接进标注编辑器，可以补标注、识别、贴图或另存
+        void OpenFromHistory(string path)
+        {
+            if (busy) return;
+            busy = true;
+            Bitmap img = null;
+            try
+            {
+                // 复制一份再进编辑器，避免 Bitmap 一直占着原文件（否则删不掉、也覆盖不了）
+                using (Image src = Image.FromFile(path))
+                {
+                    img = new Bitmap(src);
+                }
+                using (EditorForm ed = new EditorForm(img, Rectangle.Empty, false))
+                {
+                    ed.AppConfig = cfg;
+                    ed.ShowDialog();
+                    if (!ed.Cancelled && ed.Output != null)
+                    {
+                        using (ed.Output)
+                        {
+                            string saved = Engine.SaveImage(cfg, ed.Output);
+                            if (cfg.copyFileToClipboard)
+                            {
+                                if (clipKeepAlive != null) clipKeepAlive.Dispose();
+                                clipKeepAlive = new Bitmap(ed.Output);
+                                Engine.PutOnClipboard(clipKeepAlive, saved);
+                            }
+                            Notify("已保存", Path.GetFileName(saved) + "　（" + ed.Output.Width + "×" + ed.Output.Height + "）");
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("open history failed: " + ex.ToString());
+                Notify("打开失败", ex.Message);
+            }
+            finally
+            {
+                if (img != null) img.Dispose();
                 busy = false;
             }
         }
@@ -4654,7 +5187,10 @@ namespace SnapPaste
                     int before = cv.Image.GetPixel(400, 335).ToArgb();
                     cv.Undo();
                     int after = cv.Image.GetPixel(400, 335).ToArgb();
-                    TrayContext.Log("undo changedPixel=" + (before != after) + " before=" + before + " after=" + after);
+                    Rectangle tb2 = cv.TextBoundsAt(0);
+                    bool undoOk = (tb2.X == tb0.X && tb2.Y == tb0.Y);
+                    TrayContext.Log("undo ok=" + undoOk + " text=" + tb2 + " expect=" + tb0
+                        + " pixelChanged=" + (before != after));
                     TrayContext.Log("text count after undo=" + cv.TextCount + " bounds=" + cv.TextBoundsAt(0));
                     cv.ClearUndo();
                 }
@@ -4743,6 +5279,157 @@ namespace SnapPaste
                     ed.ShowDialog();
                 }
                 TrayContext.Log("editor demo closed");
+                return;
+            }
+            if (mode == "--pin-selftest")
+            {
+                string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                Rectangle vs = SystemInformation.VirtualScreen;
+                // 用合成图做自测，别把屏幕上真实的窗口内容打进示例图里
+                using (Bitmap demo = new Bitmap(520, 320))
+                {
+                    using (Graphics g = Graphics.FromImage(demo))
+                    {
+                        using (LinearGradientBrush bg = new LinearGradientBrush(new Rectangle(0, 0, 520, 320),
+                            Color.FromArgb(24, 40, 72), Color.FromArgb(15, 22, 40), 45f))
+                            g.FillRectangle(bg, 0, 0, 520, 320);
+                        using (Pen p = new Pen(Color.FromArgb(0, 184, 110), 3))
+                            g.DrawRectangle(p, 30, 60, 200, 120);
+                        using (Font f1 = new Font("Microsoft YaHei", 16f, FontStyle.Bold))
+                        using (SolidBrush b1 = new SolidBrush(Color.White))
+                            g.DrawString("贴图", f1, b1, 34, 14);
+                        using (Font f2 = new Font("Microsoft YaHei", 9.5f))
+                        using (SolidBrush b2 = new SolidBrush(Color.FromArgb(190, 205, 225)))
+                        {
+                            g.DrawString("拖动移动　滚轮缩放　Ctrl+C 复制", f2, b2, 100, 26);
+                            g.DrawString("双击 / Esc / 右键菜单 关闭", f2, b2, 40, 210);
+                            g.DrawString("截图不会再落地成文件，直接钉在屏幕上", f2, b2, 40, 240);
+                        }
+                    }
+                    PinForm pin = new PinForm(demo);
+                    pin.Location = new Point(vs.Left + (vs.Width - 520) / 2, vs.Top + (vs.Height - 320) / 2);
+                    pin.Show();
+                    pin.Activate();
+                    Application.DoEvents();
+                    Thread.Sleep(400);
+                    Application.DoEvents();
+                    Rectangle b = pin.Bounds;
+                    Thread.Sleep(120);
+                    using (Bitmap grab = Engine.CaptureRect(b))
+                    {
+                        string p = Path.Combine(dir, "效果_贴图.png");
+                        grab.Save(p, ImageFormat.Png);
+                        TrayContext.Log("pin selftest: bounds=" + b + " win=" + pin.Width + "x" + pin.Height
+                            + " topmost=" + pin.TopMost + " saved=" + p);
+                    }
+                    pin.Close();
+                    Application.DoEvents();
+                }
+                return;
+            }
+            if (mode == "--toolbar-selftest")
+            {
+                string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                using (Bitmap canvasImg = new Bitmap(600, 400))
+                {
+                    using (EditorForm ed = new EditorForm(canvasImg, Rectangle.Empty, false))
+                    {
+                        ed.AppConfig = Config.Load(cfgPath);
+                        ToolbarForm bar = new ToolbarForm(ed);
+                        bar.Show();
+                        Application.DoEvents();
+                        Rectangle b = bar.Bounds;
+                        // 工具栏是圆角异形窗，透明处会露出后面的东西；先铺一块中性底色再抓图
+                        using (Form bg = new Form())
+                        {
+                            bg.FormBorderStyle = FormBorderStyle.None;
+                            bg.StartPosition = FormStartPosition.Manual;
+                            bg.BackColor = Color.FromArgb(237, 239, 242);
+                            bg.Bounds = new Rectangle(b.X - 12, b.Y - 12, b.Width + 24, b.Height + 24);
+                            bg.TopMost = true;
+                            bg.Show();
+                            bar.BringToFront();
+                            Application.DoEvents();
+                            Thread.Sleep(350);
+                            Application.DoEvents();
+                            using (Bitmap grab = Engine.CaptureRect(bg.Bounds))
+                            {
+                                string p = Path.Combine(dir, "效果_工具栏.png");
+                                grab.Save(p, ImageFormat.Png);
+                                TrayContext.Log("toolbar selftest: bounds=" + b + " buttons=" + bar.ButtonCount + " saved=" + p);
+                            }
+                        }
+                        bar.Close();
+                    }
+                }
+                return;
+            }
+            if (mode == "--mag-selftest")
+            {
+                string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                Rectangle vs = SystemInformation.VirtualScreen;
+                // 用合成桌面做样本，示例图里不会混进真实屏幕内容
+                int cx = vs.Width / 2, cy = vs.Height / 2;
+                using (Bitmap desk = new Bitmap(vs.Width, vs.Height))
+                {
+                    using (Graphics g = Graphics.FromImage(desk))
+                    {
+                        using (LinearGradientBrush bg = new LinearGradientBrush(new Rectangle(0, 0, vs.Width, vs.Height),
+                            Color.FromArgb(28, 44, 78), Color.FromArgb(16, 22, 40), 30f))
+                            g.FillRectangle(bg, 0, 0, vs.Width, vs.Height);
+                        using (Font f = new Font("Microsoft YaHei", 16f, FontStyle.Bold))
+                        using (SolidBrush b = new SolidBrush(Color.FromArgb(240, 244, 252)))
+                        {
+                            string s = "放大镜 6× 像素对齐";
+                            SizeF sz = g.MeasureString(s, f);
+                            g.DrawString(s, f, b, cx - sz.Width / 2, cy - sz.Height / 2);
+                        }
+                        using (Font f = new Font("Microsoft YaHei", 15f, FontStyle.Bold))
+                        using (SolidBrush b = new SolidBrush(Color.White))
+                        {
+                            string s = "SnapPaste 放大镜 21×21 → 6 倍";
+                            SizeF sz = g.MeasureString(s, f);
+                            g.DrawString(s, f, b, cx - sz.Width / 2, cy - sz.Height - 60);
+                        }
+                    }
+                    Point hot = new Point(cx, cy);
+                    using (MagnifierForm m = new MagnifierForm(desk, vs, 21, 6))
+                    {
+                        m.Location = new Point(hot.X + 18, hot.Y + 18);
+                        m.Show();
+                        m.SetHot(hot);
+                        Application.DoEvents();
+                        Thread.Sleep(350);
+                        Application.DoEvents();
+                        using (Bitmap grab = Engine.CaptureRect(m.Bounds))
+                        {
+                            string p = Path.Combine(dir, "效果_放大镜.png");
+                            grab.Save(p, ImageFormat.Png);
+                            TrayContext.Log("mag selftest: bounds=" + m.Bounds + " hot=" + hot + " saved=" + p);
+                        }
+                    }
+                }
+                return;
+            }
+            if (mode == "--history-selftest")
+            {
+                History.Init(cfgPath);
+                string tmp = Path.Combine(Path.GetTempPath(), "snappaste_hist");
+                Directory.CreateDirectory(tmp);
+                History.Clear();
+                for (int i = 1; i <= 3; i++)
+                {
+                    string f = Path.Combine(tmp, "h" + i + ".png");
+                    using (Bitmap b = new Bitmap(40, 20)) { b.Save(f, ImageFormat.Png); }
+                    History.Record(f);
+                }
+                // 同一个文件再记一次，应该提到最前而不是出现两次
+                History.Record(Path.Combine(tmp, "h1.png"));
+                List<string> list = History.Load();
+                StringBuilder sb = new StringBuilder();
+                foreach (string p in list) sb.Append(Path.GetFileName(p)).Append(" ");
+                TrayContext.Log("history selftest: count=" + list.Count + " order=" + sb.ToString().Trim() + " expect=h1 h3 h2");
+                History.Clear();
                 return;
             }
             if (mode == "--settings-selftest")
