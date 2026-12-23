@@ -1,0 +1,14 @@
+# 统一换行处理：文本文件入库一律 LF，避免 Windows 工作区与仓库间因 CRLF 反复出现假改动
+* text=auto eol=lf
+
+# 可执行文件与图片按二进制处理，不做任何换行转换
+*.exe binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.dll binary
+*.pdb binary
+
+# 编译与本地配置不走文本转换
+*.ps1 text eol=crlf
+*.ini text eol=lf
