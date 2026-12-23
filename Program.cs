@@ -104,6 +104,8 @@ namespace SnapPaste
         public bool showBalloon = true;
         public bool showEditor = true;
         public int scrollFrames = 20;
+        public bool splitMonitorSelect = false;   // true = 框选限制在起始那块屏幕内
+        public bool trimScroll = true;            // true = 滚动长图自动裁掉纯白边
 
         // 大模型（文字识别 / 翻译）配置
         public string aiBaseUrl = "";
@@ -149,6 +151,8 @@ namespace SnapPaste
                         int sf;
                         if (int.TryParse(v, out sf)) { c.scrollFrames = Math.Max(2, Math.Min(40, sf)); }
                         break;
+                    case "splitmonitorselect": c.splitMonitorSelect = IsTrue(v); break;
+                    case "trimscroll": c.trimScroll = IsTrue(v); break;
                     case "aibaseurl": c.aiBaseUrl = v; break;
                     case "aiapikey": c.aiApiKey = v; break;
                     case "aimodel": c.aiModel = v; break;
@@ -235,6 +239,12 @@ namespace SnapPaste
             sb.AppendLine("");
             sb.AppendLine("; 滚动截图最多拍多少屏（2-40）");
             sb.AppendLine("scrollFrames=" + scrollFrames);
+            sb.AppendLine("");
+            sb.AppendLine("; 多屏时是否每块屏分别框选：true = 框选不能跨过屏幕接缝（坐标更准）；false = 可以跨屏框一块");
+            sb.AppendLine("splitMonitorSelect=" + (splitMonitorSelect ? "true" : "false"));
+            sb.AppendLine("");
+            sb.AppendLine("; 滚动长图拼好后是否自动裁掉四周的纯白边");
+            sb.AppendLine("trimScroll=" + (trimScroll ? "true" : "false"));
             sb.AppendLine("");
             sb.AppendLine("; 存完后是否把图片以\"文件\"形式放进剪贴板：之后在任何地方 Ctrl+V 贴出来的都是文件");
             sb.AppendLine("copyFileToClipboard=" + (copyFileToClipboard ? "true" : "false"));
@@ -1097,6 +1107,8 @@ namespace SnapPaste
         MagnifierForm mag;
         List<Rectangle> wins;          // 悬停时可选中的窗口矩形（本地坐标，按 Z 序从上到下）
         Rectangle hoverWin = Rectangle.Empty;
+        bool splitScreens;             // true = 框选限制在起始那块屏幕上，不跨屏
+        Rectangle dragScreen;          // 起始屏幕的本地矩形
         const int MAG_CELL = 21;   // 取 21×21 像素
         const int MAG_ZOOM = 6;    // 放大 6 倍
         const int MAG_GAP = 18;
@@ -1114,7 +1126,13 @@ namespace SnapPaste
         }
 
         public SnipOverlay(Bitmap deskShot, List<Rectangle> windows)
+            : this(deskShot, windows, false)
         {
+        }
+
+        public SnipOverlay(Bitmap deskShot, List<Rectangle> windows, bool splitScreens)
+        {
+            this.splitScreens = splitScreens;
             desk = deskShot;
             wins = new List<Rectangle>();
             if (windows != null)
@@ -1181,12 +1199,26 @@ namespace SnapPaste
         // 根据起点与当前终点重算选区，同步遮罩洞与放大镜
         void RecalcSel()
         {
+            Point a = p0;
+            Point b = cur;
+            if (splitScreens && dragScreen.Width > 0)
+            {
+                a = ClampToScreen(a);
+                b = ClampToScreen(b);
+            }
             sel = Rectangle.FromLTRB(
-                Math.Min(p0.X, cur.X), Math.Min(p0.Y, cur.Y),
-                Math.Max(p0.X, cur.X), Math.Max(p0.Y, cur.Y));
+                Math.Min(a.X, b.X), Math.Min(a.Y, b.Y),
+                Math.Max(a.X, b.X), Math.Max(a.Y, b.Y));
             ApplyHole(sel);
             UpdateMagnifier();
             Invalidate();
+        }
+
+        Point ClampToScreen(Point p)
+        {
+            int x = Math.Max(dragScreen.Left, Math.Min(dragScreen.Right - 1, p.X));
+            int y = Math.Max(dragScreen.Top, Math.Min(dragScreen.Bottom - 1, p.Y));
+            return new Point(x, y);
         }
 
         // 鼠标没按下时：高亮光标下的那个窗口，点一下就能整窗选中
@@ -1221,6 +1253,19 @@ namespace SnapPaste
             return hoverWin;
         }
 
+        // 自测用：模拟从 a 拖到 b，返回最终选区（用来验证"多屏分别框选"是否夹在本屏内）
+        public Rectangle DebugDrag(Point a, Point b)
+        {
+            OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, a.X, a.Y, 0));
+            OnMouseMove(new MouseEventArgs(MouseButtons.Left, 0, (a.X + b.X) / 2, (a.Y + b.Y) / 2, 0));
+            OnMouseMove(new MouseEventArgs(MouseButtons.Left, 0, b.X, b.Y, 0));
+            Rectangle r = sel;
+            dragging = false;
+            pressed = false;
+            ResetHole();
+            return r;
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             if (e.Button == MouseButtons.Right)
@@ -1235,6 +1280,12 @@ namespace SnapPaste
             pressed = true;
             dragging = false;
             sel = Rectangle.Empty;
+            if (splitScreens)
+            {
+                Rectangle sb = Screen.FromPoint(new Point(vs.Left + p0.X, vs.Top + p0.Y)).Bounds;
+                dragScreen = sb;
+                dragScreen.Offset(-vs.Left, -vs.Top);
+            }
             Invalidate();
         }
 
@@ -1325,6 +1376,7 @@ namespace SnapPaste
                 {
                     cur.X = Math.Max(0, Math.Min(vs.Width - 1, cur.X));
                     cur.Y = Math.Max(0, Math.Min(vs.Height - 1, cur.Y));
+                    if (splitScreens && dragScreen.Width > 0) cur = ClampToScreen(cur);
                     RecalcSel();
                     e.Handled = true;
                     return;
@@ -1348,6 +1400,7 @@ namespace SnapPaste
         {
             base.OnPaint(e);
             e.Graphics.SmoothingMode = SmoothingMode.None;
+            if (splitScreens) DrawSeams(e.Graphics);
             if (hoverWin.Width > 0 && !dragging)
             {
                 Rectangle hr = new Rectangle(hoverWin.Left - 1, hoverWin.Top - 1, hoverWin.Width + 1, hoverWin.Height + 1);
@@ -1376,6 +1429,29 @@ namespace SnapPaste
                 e.Graphics.DrawRectangle(pen, sel.Left - 1, sel.Top - 1, sel.Width + 1, sel.Height + 1);
             }
             DrawLabel(e.Graphics, sel, sel.Width + " × " + sel.Height, false);
+        }
+
+        // 多屏分别框选：屏幕接缝处画一条提示线，告诉用户框选不会跨屏
+        void DrawSeams(Graphics g)
+        {
+            foreach (Screen sc in Screen.AllScreens)
+            {
+                Rectangle b = sc.Bounds;
+                b.Offset(-vs.Left, -vs.Top);
+                if (b.Right < vs.Width - 2)
+                {
+                    using (SolidBrush br = new SolidBrush(Color.FromArgb(140, 0, 208, 176)))
+                        g.FillRectangle(br, b.Right - 1, b.Top, 3, b.Height);
+                }
+            }
+            using (Font f = new Font("Microsoft YaHei", 8.5f))
+            using (SolidBrush bb = new SolidBrush(Color.FromArgb(200, 20, 20, 20)))
+            {
+                string t = "多屏分别框选：本次框选不跨屏";
+                SizeF sz = g.MeasureString(t, f);
+                g.FillRectangle(bb, 12, 12, sz.Width + 12, sz.Height + 6);
+                g.DrawString(t, f, Brushes.White, 18, 15);
+            }
         }
 
         void DrawLabel(Graphics g, Rectangle r, string t, bool above)
@@ -1499,6 +1575,8 @@ namespace SnapPaste
         CheckBox chkEditor;
         CheckBox chkCopy;
         CheckBox chkBalloon;
+        CheckBox chkSplitScreen;
+        CheckBox chkTrimScroll;
         NumericUpDown numScroll;
         TextBox txtAiUrl;
         TextBox txtAiKey;
@@ -1525,7 +1603,7 @@ namespace SnapPaste
             ShowInTaskbar = true;
             BackColor = Color.White;
             Font = new Font("Microsoft YaHei", 9f);
-            ClientSize = new Size(560, 846);
+            ClientSize = new Size(560, 930);
 
             BuildUi();
             LoadValues();
@@ -1601,7 +1679,7 @@ namespace SnapPaste
             tip2.Location = new Point(16, 100);
             g2.Controls.Add(tip2);
 
-            GroupBox g3 = MakeGroup("行为", 334, 146);
+            GroupBox g3 = MakeGroup("行为", 334, 230);
             Controls.Add(g3);
             chkEditor = MakeCheck("框选松开后弹出标注工具栏", 16, 26);
             g3.Controls.Add(chkEditor);
@@ -1609,20 +1687,24 @@ namespace SnapPaste
             g3.Controls.Add(chkCopy);
             chkBalloon = MakeCheck("保存成功弹气泡提示", 16, 82);
             g3.Controls.Add(chkBalloon);
-            AddLabel(g3, "滚动截图最多", 16, 114);
+            chkSplitScreen = MakeCheck("多屏时每块屏分别框选（不跨屏）", 16, 110);
+            g3.Controls.Add(chkSplitScreen);
+            chkTrimScroll = MakeCheck("滚动长图自动裁掉纯白边", 16, 138);
+            g3.Controls.Add(chkTrimScroll);
+            AddLabel(g3, "滚动截图最多", 16, 176);
             numScroll = new NumericUpDown();
             numScroll.Minimum = 2;
             numScroll.Maximum = 40;
-            numScroll.Location = new Point(112, 110);
+            numScroll.Location = new Point(112, 172);
             numScroll.Size = new Size(60, 25);
             g3.Controls.Add(numScroll);
             Label tip4 = new Label();
             tip4.Text = "屏";
             tip4.AutoSize = true;
-            tip4.Location = new Point(178, 114);
+            tip4.Location = new Point(178, 176);
             g3.Controls.Add(tip4);
 
-            GroupBox g4 = MakeGroup("大模型（截图文字识别 / 翻译）", 490, 212);
+            GroupBox g4 = MakeGroup("大模型（截图文字识别 / 翻译）", 574, 212);
             Controls.Add(g4);
             AddLabel(g4, "服务地址", 16, 30);
             txtAiUrl = new TextBox();
@@ -1704,28 +1786,28 @@ namespace SnapPaste
             g4.Controls.Add(tipAi);
 
             lblStatus = new Label();
-            lblStatus.Location = new Point(20, 708);
+            lblStatus.Location = new Point(20, 792);
             lblStatus.Size = new Size(520, 58);
             lblStatus.ForeColor = Color.FromArgb(0, 130, 80);
             Controls.Add(lblStatus);
 
             Button btnReset = new Button();
             btnReset.Text = "恢复默认";
-            btnReset.Location = new Point(226, 776);
+            btnReset.Location = new Point(226, 860);
             btnReset.Size = new Size(88, 32);
             btnReset.Click += delegate { ResetDefaults(); };
             Controls.Add(btnReset);
 
             Button btnClose = new Button();
             btnClose.Text = "关闭";
-            btnClose.Location = new Point(330, 776);
+            btnClose.Location = new Point(330, 860);
             btnClose.Size = new Size(88, 32);
             btnClose.DialogResult = DialogResult.Cancel;
             Controls.Add(btnClose);
 
             Button btnSave = new Button();
             btnSave.Text = "保存并应用";
-            btnSave.Location = new Point(428, 776);
+            btnSave.Location = new Point(428, 860);
             btnSave.Size = new Size(110, 32);
             btnSave.Click += delegate { SaveAndApply(); };
             Controls.Add(btnSave);
@@ -1776,6 +1858,8 @@ namespace SnapPaste
             chkEditor.Checked = cfg.showEditor;
             chkCopy.Checked = cfg.copyFileToClipboard;
             chkBalloon.Checked = cfg.showBalloon;
+            chkSplitScreen.Checked = cfg.splitMonitorSelect;
+            chkTrimScroll.Checked = cfg.trimScroll;
             numScroll.Value = Math.Max(2, Math.Min(40, cfg.scrollFrames));
             txtAiUrl.Text = cfg.aiBaseUrl == null ? "" : cfg.aiBaseUrl;
             txtAiKey.Text = cfg.aiApiKey == null ? "" : cfg.aiApiKey;
@@ -1878,6 +1962,8 @@ namespace SnapPaste
             chkEditor.Checked = true;
             chkCopy.Checked = true;
             chkBalloon.Checked = true;
+            chkSplitScreen.Checked = false;
+            chkTrimScroll.Checked = true;
             numScroll.Value = def.scrollFrames;
             txtAiUrl.Text = "";
             txtAiKey.Text = "";
@@ -1960,6 +2046,8 @@ namespace SnapPaste
             c.copyFileToClipboard = chkCopy.Checked;
             c.showBalloon = chkBalloon.Checked;
             c.scrollFrames = (int)numScroll.Value;
+            c.splitMonitorSelect = chkSplitScreen.Checked;
+            c.trimScroll = chkTrimScroll.Checked;
             c.aiBaseUrl = aiUrl;
             c.aiApiKey = aiKey;
             c.aiModel = aiModel;
@@ -2042,10 +2130,81 @@ namespace SnapPaste
         }
     }
 
+    // 可再次编辑的框线标注（矩形 / 椭圆 / 箭头）：不烧进位图，选中后可改颜色、改线宽、删除
+    class ShapeAnno
+    {
+        public Tool Kind;
+        public Point A;
+        public Point B;
+        public Color Color = Color.FromArgb(255, 59, 48);
+        public int Width = 4;
+
+        public ShapeAnno Clone()
+        {
+            ShapeAnno c = new ShapeAnno();
+            c.Kind = Kind; c.A = A; c.B = B; c.Color = Color; c.Width = Width;
+            return c;
+        }
+
+        public Rectangle Rect { get { return Rectangle.FromLTRB(Math.Min(A.X, B.X), Math.Min(A.Y, B.Y), Math.Max(A.X, B.X), Math.Max(A.Y, B.Y)); } }
+
+        public Rectangle Bounds
+        {
+            get
+            {
+                Rectangle r = Rect;
+                int pad = Width + 8;
+                return Rectangle.FromLTRB(r.Left - pad, r.Top - pad, r.Right + pad, r.Bottom + pad);
+            }
+        }
+
+        // 命中：靠近线条（容差按线宽放宽）；很小的框内部也算命中，方便点中
+        public bool Hit(Point p, int tol)
+        {
+            int t = Math.Max(tol, Width + 4);
+            Rectangle r = Rect;
+            if (!Bounds.Contains(p)) return false;
+            if (Kind == Tool.Arrow)
+            {
+                return DistToSeg(p, A, B) <= t;
+            }
+            if (r.Width > 44 && r.Height > 44)
+            {
+                if (Math.Abs(p.X - r.Left) <= t || Math.Abs(p.X - r.Right) <= t
+                    || Math.Abs(p.Y - r.Top) <= t || Math.Abs(p.Y - r.Bottom) <= t) return true;
+                if (Kind == Tool.Ellipse)
+                {
+                    // 椭圆弧线：用归一化半径判断是否贴近轮廓
+                    double cx = r.Left + r.Width / 2.0, cy = r.Top + r.Height / 2.0;
+                    double rx = Math.Max(1, r.Width / 2.0), ry = Math.Max(1, r.Height / 2.0);
+                    double dx = (p.X - cx) / rx, dy = (p.Y - cy) / ry;
+                    double d = Math.Sqrt(dx * dx + dy * dy);
+                    double margin = t / Math.Min(rx, ry);
+                    return Math.Abs(d - 1.0) <= margin;
+                }
+                return false;
+            }
+            return true;
+        }
+
+        static double DistToSeg(Point p, Point a, Point b)
+        {
+            double dx = b.X - a.X, dy = b.Y - a.Y;
+            double len2 = dx * dx + dy * dy;
+            if (len2 < 0.001) return Math.Sqrt((p.X - a.X) * (double)(p.X - a.X) + (p.Y - a.Y) * (double)(p.Y - a.Y));
+            double u = ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / len2;
+            if (u < 0) u = 0;
+            if (u > 1) u = 1;
+            double x = a.X + u * dx, y = a.Y + u * dy;
+            return Math.Sqrt((p.X - x) * (p.X - x) + (p.Y - y) * (p.Y - y));
+        }
+    }
+
     class UndoState
     {
         public Bitmap Img;
         public List<TextAnno> Texts;
+        public List<ShapeAnno> Shapes;
     }
 
     class ScrollHintForm : Form
@@ -2102,6 +2261,91 @@ namespace SnapPaste
         }
     }
 
+    // 滚动截图拼完后的确认窗：预览长图，自己决定确认 / 继续滚 / 重来 / 放弃
+    class ScrollConfirmForm : Form
+    {
+        public int Choice = 3;   // 0 确认拼接  1 继续滚动  2 重新开始  3 放弃
+
+        public ScrollConfirmForm(Bitmap img, int frames, string note)
+        {
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            TopMost = true;
+            BackColor = Color.FromArgb(32, 32, 32);
+            ForeColor = Color.White;
+            Text = "滚动截图 · 确认拼接";
+            ClientSize = new Size(680, 600);
+            Font = new Font("Microsoft YaHei", 9f);
+
+            Panel pv = new Panel();
+            pv.Location = new Point(20, 16);
+            pv.Size = new Size(640, 440);
+            pv.BackColor = Color.FromArgb(22, 22, 22);
+            pv.BorderStyle = BorderStyle.FixedSingle;
+            Controls.Add(pv);
+
+            PictureBox pic = new PictureBox();
+            pic.Dock = DockStyle.Fill;
+            pic.SizeMode = PictureBoxSizeMode.Zoom;
+            pic.BackColor = Color.FromArgb(22, 22, 22);
+            pic.Image = Scale(img, 632, 432);
+            pv.Controls.Add(pic);
+
+            Label info = new Label();
+            info.AutoSize = false;
+            info.Location = new Point(20, 466);
+            info.Size = new Size(640, 44);
+            info.ForeColor = Color.FromArgb(205, 205, 205);
+            info.Text = "已拼 " + frames + " 屏，长图 " + img.Width + " × " + img.Height + " 像素\r\n"
+                + (note == null || note.Length == 0 ? "滚够了就点「确认拼接」进编辑器；不够就「继续滚动」接着拍" : note);
+            Controls.Add(info);
+
+            int bw = 132, gap = 10, by = 520;
+            int x = 20;
+            AddButton("确认拼接", x, by, bw, Color.FromArgb(0, 150, 110), delegate { Choice = 0; Close(); });
+            x += bw + gap;
+            AddButton("继续滚动", x, by, bw, Color.FromArgb(58, 58, 58), delegate { Choice = 1; Close(); });
+            x += bw + gap;
+            AddButton("重新开始", x, by, bw, Color.FromArgb(58, 58, 58), delegate { Choice = 2; Close(); });
+            x += bw + gap;
+            AddButton("放弃", x, by, 100, Color.FromArgb(58, 58, 58), delegate { Choice = 3; Close(); });
+        }
+
+        void AddButton(string txt, int x, int y, int w, Color bg, EventHandler onClick)
+        {
+            Button b = new Button();
+            b.Text = txt;
+            b.Location = new Point(x, y);
+            b.Size = new Size(w, 40);
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = 0;
+            b.BackColor = bg;
+            b.ForeColor = Color.White;
+            b.Font = new Font("Microsoft YaHei", 10f);
+            b.Cursor = Cursors.Hand;
+            b.Click += onClick;
+            Controls.Add(b);
+        }
+
+        static Bitmap Scale(Bitmap src, int maxW, int maxH)
+        {
+            double s = Math.Min((double)maxW / src.Width, (double)maxH / src.Height);
+            if (s > 1) s = 1;
+            int w = Math.Max(1, (int)(src.Width * s));
+            int h = Math.Max(1, (int)(src.Height * s));
+            Bitmap dst = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(dst))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(src, new Rectangle(0, 0, w, h));
+            }
+            return dst;
+        }
+    }
+
     class CanvasBox : Control
     {
         public Bitmap Image;
@@ -2113,6 +2357,9 @@ namespace SnapPaste
         List<UndoState> undo = new List<UndoState>();
         const int MaxUndo = 20;
         List<TextAnno> texts = new List<TextAnno>();
+        List<ShapeAnno> shapes = new List<ShapeAnno>();
+        ShapeAnno selected;      // 选中的框线标注：可改颜色、改线宽、Delete 删除
+        TextAnno selectedText;   // 选中的文字：点色块可以改字色
 
         Point p0, p1;
         bool drawing;
@@ -2146,6 +2393,8 @@ namespace SnapPaste
             st.Img = new Bitmap(Image);
             st.Texts = new List<TextAnno>();
             foreach (TextAnno t in texts) st.Texts.Add(t.Clone());
+            st.Shapes = new List<ShapeAnno>();
+            foreach (ShapeAnno s in shapes) st.Shapes.Add(s.Clone());
             undo.Add(st);
             if (undo.Count > MaxUndo)
             {
@@ -2164,7 +2413,10 @@ namespace SnapPaste
             Image = last.Img;
             if (old != null) old.Dispose();
             texts = last.Texts;
+            shapes = last.Shapes;
             dragging = null;
+            selected = null;
+            selectedText = null;
             Invalidate();
         }
 
@@ -2179,7 +2431,10 @@ namespace SnapPaste
             ClearUndo();
             DropStroke();
             texts.Clear();
+            shapes.Clear();
             dragging = null;
+            selected = null;
+            selectedText = null;
             nextNumber = 1;
             Bitmap old = Image;
             Image = img;
@@ -2216,9 +2471,31 @@ namespace SnapPaste
             {
                 g.DrawImageUnscaled(Image, 0, 0);
                 if (hlLayer != null) g.DrawImageUnscaled(hlLayer, 0, 0);
+                foreach (ShapeAnno s in shapes) DrawShape(g, s.Kind, s.A, s.B, s.Color, s.Width);
                 foreach (TextAnno t in texts) DrawAnno(g, t);
             }
             return outp;
+        }
+
+        void DrawSelection(Graphics g)
+        {
+            Rectangle b = selected.Bounds;
+            using (Pen p = new Pen(Color.FromArgb(0, 153, 255), 1))
+            {
+                p.DashStyle = DashStyle.Dash;
+                g.DrawRectangle(p, b);
+            }
+            using (SolidBrush hb = new SolidBrush(Color.White))
+            using (Pen hp = new Pen(Color.FromArgb(0, 153, 255), 1))
+            {
+                foreach (Point c in new Point[] {
+                    new Point(b.Left, b.Top), new Point(b.Right, b.Top),
+                    new Point(b.Left, b.Bottom), new Point(b.Right, b.Bottom) })
+                {
+                    g.FillRectangle(hb, c.X - 3, c.Y - 3, 6, 6);
+                    g.DrawRectangle(hp, c.X - 3, c.Y - 3, 6, 6);
+                }
+            }
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -2228,7 +2505,9 @@ namespace SnapPaste
             e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
             e.Graphics.DrawImageUnscaled(Image, 0, 0);
             if (hlLayer != null) e.Graphics.DrawImageUnscaled(hlLayer, 0, 0);
+            foreach (ShapeAnno s in shapes) DrawShape(e.Graphics, s.Kind, s.A, s.B, s.Color, s.Width);
             foreach (TextAnno t in texts) DrawAnno(e.Graphics, t);
+            if (selected != null && !drawing) DrawSelection(e.Graphics);
             if (dragging != null)
             {
                 Rectangle r = dragging.Bounds;
@@ -2530,9 +2809,11 @@ namespace SnapPaste
             else if (Tool == Tool.Text)
             {
                 drawing = false;
+                selected = null;
                 TextAnno hit = HitText(p0);
                 if (hit != null)
                 {
+                    selectedText = hit;
                     dragging = hit;
                     dragOrigin = hit.Pos;
                     dragStart = p0;
@@ -2542,11 +2823,26 @@ namespace SnapPaste
                 }
                 else
                 {
+                    selectedText = null;
                     StartText(p0);
                 }
             }
             else
             {
+                // 矩形 / 椭圆 / 箭头：先看是不是点在已有框线上 —— 是就选中它（后面改色、改线宽、删除），不新建
+                ShapeAnno hitShape = HitShape(p0);
+                if (hitShape != null)
+                {
+                    drawing = false;
+                    selected = hitShape;
+                    selectedText = null;
+                    Cursor = Cursors.SizeAll;
+                    TrayContext.Log("shape selected: " + hitShape.Kind + " rect=" + hitShape.Rect + " color=" + hitShape.Color.R + "," + hitShape.Color.G + "," + hitShape.Color.B + " w=" + hitShape.Width);
+                    Invalidate();
+                    return;
+                }
+                selected = null;
+                selectedText = null;
                 Invalidate();
             }
         }
@@ -2633,13 +2929,107 @@ namespace SnapPaste
                 if (r.Width > 2 || r.Height > 2)
                 {
                     PushUndo();
-                    using (Graphics g = Graphics.FromImage(Image))
-                    {
-                        DrawShape(g, Tool, p0, e.Location, Ink, InkWidth);
-                    }
+                    ShapeAnno s = new ShapeAnno();
+                    s.Kind = Tool;
+                    s.A = p0;
+                    s.B = e.Location;
+                    s.Color = Ink;
+                    s.Width = InkWidth;
+                    shapes.Add(s);
+                    selected = s;      // 画完即选中，方便马上换色、换粗细
+                    selectedText = null;
+                    TrayContext.Log("shape added: " + s.Kind + " rect=" + s.Rect + " count=" + shapes.Count);
                 }
             }
             Invalidate();
+        }
+
+        // ---- 框线标注的再次编辑 ----
+
+        public ShapeAnno HitShape(Point p)
+        {
+            for (int i = shapes.Count - 1; i >= 0; i--)
+            {
+                if (shapes[i].Hit(p, 6)) return shapes[i];
+            }
+            return null;
+        }
+
+        public int ShapeCount { get { return shapes.Count; } }
+
+        public bool HasSelection { get { return selected != null || selectedText != null; } }
+
+        public string SelectedInfo
+        {
+            get
+            {
+                if (selected != null)
+                    return selected.Kind + " " + selected.Rect + " #" + selected.Color.R.ToString("X2")
+                        + selected.Color.G.ToString("X2") + selected.Color.B.ToString("X2") + " w=" + selected.Width;
+                if (selectedText != null) return "text " + selectedText.Pos + " #" + selectedText.Color.R.ToString("X2")
+                        + selectedText.Color.G.ToString("X2") + selectedText.Color.B.ToString("X2");
+                return "";
+            }
+        }
+
+        public void ClearSelection()
+        {
+            if (selected == null && selectedText == null) return;
+            selected = null;
+            selectedText = null;
+            Invalidate();
+        }
+
+        // 换颜色：选中了框线就改框线，选中了文字就改字色；都没选中则只是换画笔颜色
+        public void ApplyColor(Color c)
+        {
+            if (selected != null)
+            {
+                PushUndo();
+                selected.Color = c;
+                TrayContext.Log("shape recolor: " + c.R + "," + c.G + "," + c.B);
+                Invalidate();
+            }
+            else if (selectedText != null)
+            {
+                PushUndo();
+                selectedText.Color = c;
+                TrayContext.Log("text recolor: " + c.R + "," + c.G + "," + c.B);
+                Invalidate();
+            }
+        }
+
+        // 换线宽：只作用于选中的框线
+        public void ApplyWidth(int w)
+        {
+            if (selected == null) return;
+            PushUndo();
+            selected.Width = w;
+            TrayContext.Log("shape rewidth: " + w);
+            Invalidate();
+        }
+
+        public bool DeleteSelected()
+        {
+            if (selected != null)
+            {
+                PushUndo();
+                shapes.Remove(selected);
+                TrayContext.Log("shape deleted, left=" + shapes.Count);
+                selected = null;
+                Invalidate();
+                return true;
+            }
+            if (selectedText != null)
+            {
+                PushUndo();
+                texts.Remove(selectedText);
+                TrayContext.Log("text deleted, left=" + texts.Count);
+                selectedText = null;
+                Invalidate();
+                return true;
+            }
+            return false;
         }
 
         void StartText(Point pt)
@@ -2745,6 +3135,33 @@ namespace SnapPaste
         public void SimUp(Point p)
         {
             OnMouseUp(new MouseEventArgs(MouseButtons.Left, 1, p.X, p.Y, 0));
+        }
+
+        // ---- 自测辅助 ----
+        public Rectangle DebugDragShape(Point a, Point b)
+        {
+            SimDown(a);
+            SimMove(new Point((a.X + b.X) / 2, (a.Y + b.Y) / 2));
+            SimMove(b);
+            SimUp(b);
+            return shapes.Count > 0 ? shapes[shapes.Count - 1].Rect : Rectangle.Empty;
+        }
+
+        public bool DebugClick(Point p)
+        {
+            SimDown(p);
+            return selected != null;
+        }
+
+        // 出效果图用：把选中状态的虚线框和四角手柄也画进去
+        public Bitmap RenderWithSelection()
+        {
+            Bitmap b = Render();
+            if (selected != null)
+            {
+                using (Graphics g = Graphics.FromImage(b)) DrawSelection(g);
+            }
+            return b;
         }
 
         public void SimText(string s)
@@ -3676,6 +4093,23 @@ namespace SnapPaste
             return "";
         }
 
+        // 自测用：等价于点第二排的色块 / 线宽点（走同一段处理逻辑）
+        public void DebugClickSwatch(int i)
+        {
+            if (i < 0 || i >= colors.Length) return;
+            Ink = colors[i];
+            owner.SetInk(Ink, InkWidth);
+            Invalidate();
+        }
+
+        public void DebugClickWidth(int i)
+        {
+            if (i < 0 || i >= widths.Length) return;
+            InkWidth = widths[i];
+            owner.SetInk(Ink, InkWidth);
+            Invalidate();
+        }
+
         void DrawIcon(Graphics g, string kind, Rectangle cell, bool active)
         {
             Color c = active ? Color.FromArgb(0, 184, 110) : Color.FromArgb(62, 62, 62);
@@ -4255,6 +4689,8 @@ namespace SnapPaste
 
         public Tool CurrentTool { get { return canvas.Tool; } }
 
+        public CanvasBox Canvas { get { return canvas; } }
+
         void FitToScreen()
         {
             Rectangle scr = SystemInformation.WorkingArea;
@@ -4314,6 +4750,7 @@ namespace SnapPaste
         public void SetTool(Tool t)
         {
             canvas.CommitText();
+            if (canvas.Tool != t) canvas.ClearSelection();
             canvas.Tool = t;
             if (t == Tool.Picker) canvas.PreparePicker();
         }
@@ -4327,6 +4764,12 @@ namespace SnapPaste
         public void SetInk(Color c, int w)
         {
             canvas.CommitText();
+            // 有选中的框线 / 文字时，改的是选中对象的颜色和线宽
+            if (canvas.HasSelection)
+            {
+                if (canvas.Ink != c) canvas.ApplyColor(c);
+                if (canvas.InkWidth != w) canvas.ApplyWidth(w);
+            }
             canvas.Ink = c;
             canvas.InkWidth = w;
         }
@@ -4462,38 +4905,100 @@ namespace SnapPaste
                 if (mask != null && mask.Visible) mask.Visible = false;
                 if (bar != null) bar.Visible = false;
                 Thread.Sleep(240);
-                int frames = 0;
-                ScrollHintForm hint = new ScrollHintForm(screenRect);
-                Bitmap big = null;
-                try
+
+                int maxShots = Math.Max(60, AppConfig != null ? AppConfig.scrollFrames : 20);
+                Bitmap cur = null;       // 当前已拼好的长图
+                int totalFrames = 0;     // 累计屏数（续拍时累加）
+                string note = "";
+
+                while (true)
                 {
-                    hint.Show();
-                    Application.DoEvents();
-                    big = Engine.ScrollCaptureManual(screenRect,
-                        Math.Max(60, AppConfig != null ? AppConfig.scrollFrames : 20), out frames,
-                        delegate(int f, int h)
-                        {
-                            hint.SetProgress(f, h);
-                            Application.DoEvents();
-                        });
+                    int frames = 0;
+                    Bitmap got = null;
+                    ScrollHintForm hint = new ScrollHintForm(screenRect);
+                    try
+                    {
+                        hint.Show();
+                        Application.DoEvents();
+                        int baseFrames = cur == null ? 0 : Math.Max(1, totalFrames);
+                        got = Engine.ScrollCaptureManual(screenRect, maxShots, out frames,
+                            delegate(int f, int h)
+                            {
+                                hint.SetProgress(baseFrames + f, h);
+                                Application.DoEvents();
+                            }, cur);
+                    }
+                    finally
+                    {
+                        if (!hint.IsDisposed) hint.Close();
+                    }
+
+                    if (got == null && cur == null)
+                    {
+                        MessageBox.Show("滚动截图没采到内容：需要你自己用鼠标滚轮滚动选区里的页面。\r\n\r\n用法：点卷轴后把鼠标移到选区里，用滚轮往下滚，程序会自动拼接；停手后会弹预览让你确认。", "截图快存", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return;
+                    }
+                    if (got == null)
+                    {
+                        TrayContext.Log("scroll resume: no new content, frames stay " + totalFrames);
+                        note = "这次没有采到新内容（滚轮没滚动？），长图仍是上一次的结果";
+                    }
+                    else
+                    {
+                        bool resumed = cur != null;
+                        if (cur != null) cur.Dispose();
+                        cur = got;
+                        totalFrames = resumed ? totalFrames + Math.Max(1, frames - 1) : frames;
+                        note = "";
+                    }
+
+                    int choice;
+                    using (ScrollConfirmForm cf = new ScrollConfirmForm(cur, Math.Max(1, totalFrames), note))
+                    {
+                        cf.ShowDialog();
+                        choice = cf.Choice;
+                    }
+                    TrayContext.Log("scroll confirm: choice=" + choice + " frames=" + totalFrames + " height=" + cur.Height);
+
+                    if (choice == 0) break;
+                    if (choice == 1) { note = ""; continue; }         // 继续滚动：拿当前长图当底继续接
+                    if (choice == 2)                                  // 重新开始
+                    {
+                        cur.Dispose();
+                        cur = null;
+                        totalFrames = 0;
+                        note = "";
+                        continue;
+                    }
+                    cur.Dispose();
+                    TrayContext.Log("scroll capture cancelled at confirm");
+                    return;
                 }
-                finally
+
+                if (cur != null && AppConfig != null && AppConfig.trimScroll)
                 {
-                    if (!hint.IsDisposed) hint.Close();
+                    int t, b, l, r;
+                    Bitmap trimmed = Engine.TrimWhiteBorders(cur, out t, out b, out l, out r);
+                    if (trimmed != cur)
+                    {
+                        TrayContext.Log("scroll trim white: " + cur.Width + "x" + cur.Height + " -> "
+                            + trimmed.Width + "x" + trimmed.Height
+                            + " (top=" + t + " bottom=" + b + " left=" + l + " right=" + r + ")");
+                        cur.Dispose();
+                        cur = trimmed;
+                    }
+                    else
+                    {
+                        TrayContext.Log("scroll trim white: nothing to trim");
+                    }
                 }
-                if (big == null)
-                {
-                    MessageBox.Show("滚动截图没采到内容：需要你自己用鼠标滚轮滚动选区里的页面。\r\n\r\n用法：点卷轴后把鼠标移到选区里，用滚轮往下滚，程序会自动拼接；停止滚动约 1.5 秒自动结束。", "截图快存", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
-                else
-                {
-                    TrayContext.Log("scroll capture done: frames=" + frames + " size=" + big.Width + "x" + big.Height);
-                    canvas.SetImage(big);
-                    FitToScreen();
-                    PlaceBar();
-                    if (Engine.LastScrollHadGap)
-                        MessageBox.Show("长图已经拼好，但其中有一处因为滚动太快被跳过了（那块内容没进长图）。\r\n\r\n想拼完整的话，重新点卷轴，滚动时慢一点、连续地滚即可。", "截图快存", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
+
+                TrayContext.Log("scroll capture done: frames=" + totalFrames + " size=" + cur.Width + "x" + cur.Height);
+                canvas.SetImage(cur);
+                FitToScreen();
+                PlaceBar();
+                if (Engine.LastScrollHadGap)
+                    MessageBox.Show("长图已经拼好，但其中有一处因为滚动太快被跳过了（那块内容没进长图）。\r\n\r\n想拼完整的话，重新点卷轴，滚动时慢一点、连续地滚即可。", "截图快存", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {
@@ -4550,6 +5055,10 @@ namespace SnapPaste
             if (e.Control && e.KeyCode == Keys.Z) { DoUndo(); return; }
             if (e.Control && e.KeyCode == Keys.S) { SaveAs(); return; }
             if (e.Control && e.KeyCode == Keys.Enter) { Done(); return; }
+            if (e.KeyCode == Keys.Delete || e.KeyCode == Keys.Back)
+            {
+                if (canvas.DeleteSelected()) { e.SuppressKeyPress = true; return; }
+            }
             base.OnKeyDown(e);
         }
     }
@@ -4620,7 +5129,7 @@ namespace SnapPaste
             return list;
         }
 
-        public static Rectangle SelectRegion()
+        public static Rectangle SelectRegion(Config cfg)
         {
             Rectangle vs = SystemInformation.VirtualScreen;
             Rectangle result = Rectangle.Empty;
@@ -4632,7 +5141,8 @@ namespace SnapPaste
             // 窗口矩形也必须在弹出遮罩之前取，否则遮罩自己会被算进去
             List<Rectangle> wins = EnumTopWindows();
             TrayContext.Log("select region: windows=" + wins.Count);
-            using (SnipOverlay f = new SnipOverlay(desk, wins))
+            bool split = cfg != null && cfg.splitMonitorSelect;
+            using (SnipOverlay f = new SnipOverlay(desk, wins, split))
             {
                 f.ShowDialog();
                 if (!f.Cancelled)
@@ -4950,6 +5460,12 @@ namespace SnapPaste
 
         public static Bitmap ScrollCaptureManual(Rectangle rect, int maxFrames, out int frameCount, Action<int, int> onProgress)
         {
+            return ScrollCaptureManual(rect, maxFrames, out frameCount, onProgress, null);
+        }
+
+        // seed != null：在已拼好的长图上继续追加（"继续滚动"），seed 不会被释放
+        public static Bitmap ScrollCaptureManual(Rectangle rect, int maxFrames, out int frameCount, Action<int, int> onProgress, Bitmap seed)
+        {
             frameCount = 0;
             if (rect.Width < 20 || rect.Height < 20) return null;
             LastAppendHint = 0;
@@ -4957,12 +5473,14 @@ namespace SnapPaste
 
             const int interval = 90;
             int maxShots = Math.Max(2, maxFrames);
+            bool resumed = seed != null;
 
-            Bitmap result = CaptureRect(rect);
+            Bitmap result = resumed ? new Bitmap(seed) : CaptureRect(rect);
+            if (result == null) return null;
             frameCount = 1;
             if (onProgress != null) onProgress(frameCount, result.Height);
 
-            bool staticKnown = false;
+            bool staticKnown = resumed;      // 续拍时底部固定区已经在上一轮裁掉了，不再重复裁
             int staticBottom = 0;
             int idle = 0;
             int waited = 0;
@@ -5058,6 +5576,64 @@ namespace SnapPaste
                 result.Dispose();
                 throw;
             }
+        }
+
+        // 长截图裁白边：从四边往里裁掉整行/整列都是近白色的部分（最多各裁 1/3，避免裁过头）
+        public static Bitmap TrimWhiteBorders(Bitmap src, out int top, out int bottom, out int left, out int right)
+        {
+            top = bottom = left = right = 0;
+            if (src == null) return src;
+            int w = src.Width, h = src.Height;
+            if (w < 40 || h < 40) return src;
+
+            BitmapData bd = src.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            int stride = bd.Stride;
+            byte[] buf = new byte[stride * h];
+            try { Marshal.Copy(bd.Scan0, buf, 0, buf.Length); }
+            finally { src.UnlockBits(bd); }
+
+            int maxV = h / 3, maxH = w / 3;
+            while (top < maxV && whiteRow(buf, stride, w, top)) top++;
+            while (bottom < maxV && whiteRow(buf, stride, w, h - 1 - bottom)) bottom++;
+            while (left < maxH && whiteCol(buf, stride, h, left)) left++;
+            while (right < maxH && whiteCol(buf, stride, h, w - 1 - right)) right++;
+
+            if (top + bottom + left + right == 0) return src;
+            Rectangle r = new Rectangle(left, top, w - left - right, h - top - bottom);
+            if (r.Width < 40 || r.Height < 40)
+            {
+                top = bottom = left = right = 0;
+                return src;
+            }
+            Bitmap dst = new Bitmap(r.Width, r.Height, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(dst))
+                g.DrawImage(src, new Rectangle(0, 0, r.Width, r.Height), r, GraphicsUnit.Pixel);
+            return dst;
+        }
+
+        static bool whiteRow(byte[] buf, int stride, int w, int y)
+        {
+            int row = y * stride;
+            int tot = 0, white = 0;
+            for (int x = 0; x < w; x += 4)
+            {
+                int o = row + x * 4;
+                if (buf[o] >= 246 && buf[o + 1] >= 246 && buf[o + 2] >= 246) white++;
+                tot++;
+            }
+            return tot > 0 && white >= tot * 0.99;
+        }
+
+        static bool whiteCol(byte[] buf, int stride, int h, int x)
+        {
+            int tot = 0, white = 0;
+            for (int y = 0; y < h; y += 4)
+            {
+                int o = y * stride + x * 4;
+                if (buf[o] >= 246 && buf[o + 1] >= 246 && buf[o + 2] >= 246) white++;
+                tot++;
+            }
+            return tot > 0 && white >= tot * 0.99;
         }
 
         static void WheelStep(int notches)
@@ -5273,6 +5849,185 @@ namespace SnapPaste
         }
     }
 
+    // 关于：项目简介 + 仓库地址 + 作者
+    class AboutForm : Form
+    {
+        public const string AppName = "SnapPaste · 截图快存";
+        public const string AppVersion = "v1.3.0";
+        public const string RepoUrl = "https://github.com/penjw/snap-paste";
+        public const string Author = "penjw";
+
+        Label status;
+
+        public AboutForm()
+        {
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            Text = "关于 " + AppName;
+            ClientSize = new Size(600, 486);
+            BackColor = Color.FromArgb(30, 30, 30);
+            ForeColor = Color.White;
+            Font = new Font("Microsoft YaHei", 9f);
+
+            Panel logo = new Panel();
+            logo.Location = new Point(28, 24);
+            logo.Size = new Size(64, 64);
+            logo.Paint += delegate(object s, PaintEventArgs e) { DrawLogo(e.Graphics, 64); };
+            Controls.Add(logo);
+
+            Label t = new Label();
+            t.AutoSize = true;
+            t.Location = new Point(108, 26);
+            t.Font = new Font("Microsoft YaHei", 15f, FontStyle.Bold);
+            t.Text = AppName;
+            Controls.Add(t);
+
+            Label v = new Label();
+            v.AutoSize = true;
+            v.Location = new Point(112, 62);
+            v.ForeColor = Color.FromArgb(0, 200, 160);
+            v.Font = new Font("Consolas", 10f);
+            v.Text = AppVersion + "　·　MIT License";
+            Controls.Add(v);
+
+            Label desc = new Label();
+            desc.AutoSize = false;
+            desc.Location = new Point(28, 104);
+            desc.Size = new Size(544, 62);
+            desc.ForeColor = Color.FromArgb(210, 210, 210);
+            desc.Text = "常驻托盘的 Windows 截图小工具：全局快捷键框选、复制图片直接存成文件、"
+                + "截图后标注编辑、滚动长图拼接、调大模型识别文字与翻译。\r\n"
+                + "单个 exe、无需安装运行库，配置全部走设置窗口。";
+            Controls.Add(desc);
+
+            Label caps = new Label();
+            caps.AutoSize = false;
+            caps.Location = new Point(28, 174);
+            caps.Size = new Size(544, 132);
+            caps.ForeColor = Color.FromArgb(185, 185, 185);
+            caps.Text = "主要功能\r\n"
+                + "· 框选截图（带放大镜、方向键微调、窗口自动识别、延时 3/5/10 秒）\r\n"
+                + "· 剪贴板里的图片一键落盘，之后 Ctrl+V 贴出来的就是文件\r\n"
+                + "· 标注：矩形、椭圆、箭头、画笔、高亮、马赛克、文字、序号、取色器（框线可再选中改色改粗细）\r\n"
+                + "· 滚动长图自动拼接（可续拍、可重来、自动裁白边）、贴图对照、最近截图\r\n"
+                + "· 大模型识别文字 / 翻译，支持本机 ollama 离线跑";
+            Controls.Add(caps);
+
+            Panel line = new Panel();
+            line.Location = new Point(28, 316);
+            line.Size = new Size(544, 1);
+            line.BackColor = Color.FromArgb(60, 60, 60);
+            Controls.Add(line);
+
+            AddInfoRow("项目地址", RepoUrl, 330);
+            AddInfoRow("作者 ID", Author + "（GitHub）", 360);
+            AddInfoRow("许可证", "MIT License", 390);
+
+            status = new Label();
+            status.AutoSize = false;
+            status.Location = new Point(28, 420);
+            status.Size = new Size(280, 24);
+            status.ForeColor = Color.FromArgb(160, 160, 160);
+            status.Text = "";
+            Controls.Add(status);
+
+            AddButton("打开项目主页", 210, 442, 140, Color.FromArgb(0, 150, 110), delegate
+            {
+                try
+                {
+                    System.Diagnostics.Process.Start(RepoUrl);
+                    status.Text = "已在浏览器中打开项目主页";
+                }
+                catch (Exception ex)
+                {
+                    status.Text = "打开失败：" + ex.Message;
+                    TrayContext.Log("about open url failed: " + ex.Message);
+                }
+            });
+            AddButton("复制地址", 358, 442, 100, Color.FromArgb(58, 58, 58), delegate
+            {
+                try
+                {
+                    Clipboard.SetText(RepoUrl);
+                    status.Text = "项目地址已复制";
+                }
+                catch (Exception ex)
+                {
+                    status.Text = "复制失败：" + ex.Message;
+                }
+            });
+            AddButton("关闭", 466, 442, 100, Color.FromArgb(58, 58, 58), delegate { Close(); });
+        }
+
+        void AddInfoRow(string key, string val, int y)
+        {
+            Label k = new Label();
+            k.AutoSize = true;
+            k.Location = new Point(28, y);
+            k.ForeColor = Color.FromArgb(140, 140, 140);
+            k.Text = key;
+            Controls.Add(k);
+
+            Label v = new Label();
+            v.AutoSize = true;
+            v.Location = new Point(104, y);
+            v.ForeColor = Color.White;
+            v.Text = val;
+            Controls.Add(v);
+        }
+
+        void AddButton(string txt, int x, int y, int w, Color bg, EventHandler onClick)
+        {
+            Button b = new Button();
+            b.Text = txt;
+            b.Location = new Point(x, y);
+            b.Size = new Size(w, 34);
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = 0;
+            b.BackColor = bg;
+            b.ForeColor = Color.White;
+            b.Cursor = Cursors.Hand;
+            b.Click += onClick;
+            Controls.Add(b);
+        }
+
+        // 程序标记：绿色圆角框 + 白色取景角 + 中间一条斜切的“剪”线
+        static void DrawLogo(Graphics g, int size)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(0, 0, size - 1, size - 1);
+            using (GraphicsPath p = ToolbarForm.RoundRect(r, 14))
+            using (LinearGradientBrush br = new LinearGradientBrush(r,
+                Color.FromArgb(0, 190, 140), Color.FromArgb(0, 132, 255), 45f))
+            {
+                g.FillPath(br, p);
+            }
+            using (Pen w = new Pen(Color.White, Math.Max(2f, size / 20f)))
+            {
+                float m = size * 0.22f;
+                float L = size * 0.16f;
+                g.DrawLine(w, m, m, m + L, m);
+                g.DrawLine(w, m, m, m, m + L);
+                g.DrawLine(w, size - m, m, size - m - L, m);
+                g.DrawLine(w, size - m, m, size - m, m + L);
+                g.DrawLine(w, m, size - m, m + L, size - m);
+                g.DrawLine(w, m, size - m, m, size - m - L);
+                g.DrawLine(w, size - m, size - m, size - m - L, size - m);
+                g.DrawLine(w, size - m, size - m, size - m, size - m - L);
+            }
+            using (Pen cut = new Pen(Color.FromArgb(235, 255, 255, 255), Math.Max(2f, size / 16f)))
+            {
+                cut.StartCap = LineCap.Round;
+                cut.EndCap = LineCap.Round;
+                g.DrawLine(cut, size * 0.36f, size * 0.64f, size * 0.64f, size * 0.36f);
+                g.DrawLine(cut, size * 0.36f, size * 0.36f, size * 0.64f, size * 0.64f);
+            }
+        }
+    }
+
     class TrayContext : ApplicationContext
     {
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -5329,6 +6084,7 @@ namespace SnapPaste
             miStartup.Checked = IsStartupEnabled();
             menu.Items.Add(miStartup);
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem("关于", null, delegate { ShowAbout(); }));
             menu.Items.Add(new ToolStripMenuItem("退出", null, delegate { Quit(); }));
 
             // 菜单每次弹出时按磁盘上的记录重建，删掉文件或别处新存的图都能反映出来
@@ -5421,7 +6177,7 @@ namespace SnapPaste
             busy = true;
             try
             {
-                Rectangle screenRect = Engine.SelectRegion();
+                Rectangle screenRect = Engine.SelectRegion(cfg);
                 if (screenRect.Width < 2 || screenRect.Height < 2) return;
                 Thread.Sleep(140);
 
@@ -5624,6 +6380,21 @@ namespace SnapPaste
                 System.Diagnostics.Process.Start("explorer.exe", "\"" + cfg.ResolveSaveFolder() + "\"");
             }
             catch (Exception ex) { Log("open folder: " + ex.Message); }
+        }
+
+        public void ShowAbout()
+        {
+            try
+            {
+                using (AboutForm f = new AboutForm())
+                {
+                    f.ShowDialog();
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("about open failed: " + ex);
+            }
         }
 
         void ToggleStartup()
@@ -5834,7 +6605,7 @@ namespace SnapPaste
         // 框选 -> 截图 -> 编辑器 -> 保存，命令行与延时截图共用的流程
         static void CaptureCli(Config c)
         {
-            Rectangle r = Engine.SelectRegion();
+            Rectangle r = Engine.SelectRegion(c);
             if (r.Width < 2 || r.Height < 2)
             {
                 TrayContext.Log("cli capture cancelled");
@@ -6119,6 +6890,79 @@ namespace SnapPaste
                         TrayContext.Log("scroll-test: frames=" + frames + " size=" + big.Width + "x" + big.Height + " saved=" + p);
                         big.Dispose();
                     }
+                    tf.Close();
+                }
+                return;
+            }
+            if (mode == "--scroll-confirm-selftest")
+            {
+                string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                using (ScrollTestForm tf = new ScrollTestForm())
+                {
+                    tf.Show();
+                    tf.Activate();
+                    Application.DoEvents();
+                    Thread.Sleep(400);
+                    Rectangle cr = tf.CaptureRect;
+                    Native.SetCursorPos(cr.Left + cr.Width / 2, cr.Top + cr.Height / 2);
+
+                    Thread pusher = new Thread(delegate()
+                    {
+                        for (int i = 0; i < 12; i++)
+                        {
+                            Native.mouse_event(Native.MOUSEEVENTF_WHEEL, 0, 0, -120, UIntPtr.Zero);
+                            Thread.Sleep(300);
+                        }
+                    });
+                    pusher.IsBackground = true;
+                    pusher.Start();
+
+                    int f1 = 0, f2 = 0;
+                    Bitmap big1 = Engine.ScrollCaptureManual(cr, 20, out f1,
+                        delegate(int f, int h) { Application.DoEvents(); });
+                    if (big1 == null)
+                    {
+                        TrayContext.Log("scroll confirm selftest: first run got nothing");
+                        tf.Close();
+                        return;
+                    }
+
+                    // 续拍：拿第一段当底，再滚一段接着接
+                    Thread pusher2 = new Thread(delegate()
+                    {
+                        for (int i = 0; i < 10; i++)
+                        {
+                            Native.mouse_event(Native.MOUSEEVENTF_WHEEL, 0, 0, -120, UIntPtr.Zero);
+                            Thread.Sleep(300);
+                        }
+                    });
+                    pusher2.IsBackground = true;
+                    pusher2.Start();
+                    Native.SetCursorPos(cr.Left + cr.Width / 2, cr.Top + cr.Height / 2);
+
+                    Bitmap big2 = Engine.ScrollCaptureManual(cr, 20, out f2,
+                        delegate(int f, int h) { Application.DoEvents(); }, big1);
+                    TrayContext.Log("scroll confirm selftest: first=" + big1.Width + "x" + big1.Height
+                        + " frames=" + f1 + " resume=" + (big2 == null ? "null" : big2.Width + "x" + big2.Height)
+                        + " frames=" + f2 + " (续拍后应变长)");
+
+                    Bitmap show = big2 != null ? big2 : big1;
+                    using (ScrollConfirmForm dlg = new ScrollConfirmForm(show, Math.Max(f1, f2), ""))
+                    {
+                        dlg.Show();
+                        Application.DoEvents();
+                        Thread.Sleep(400);
+                        Application.DoEvents();
+                        using (Bitmap grab = Engine.CaptureRect(dlg.Bounds))
+                        {
+                            string p = Path.Combine(dir, "效果_滚动确认.png");
+                            grab.Save(p, ImageFormat.Png);
+                            TrayContext.Log("scroll confirm selftest: saved=" + p + " size=" + grab.Width + "x" + grab.Height);
+                        }
+                        dlg.Close();
+                    }
+                    if (big2 != null && big2 != big1) big2.Dispose();
+                    big1.Dispose();
                     tf.Close();
                 }
                 return;
@@ -6440,6 +7284,126 @@ namespace SnapPaste
                         }
                         bar.Close();
                     }
+                }
+                return;
+            }
+            if (mode == "--annot-selftest")
+            {
+                string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                using (Bitmap shot = MakeDemoShot())
+                {
+                    CanvasBox cv = new CanvasBox(shot);
+                    cv.Ink = Color.FromArgb(255, 59, 48);
+                    cv.InkWidth = 4;
+                    cv.Tool = Tool.Rect;
+                    // 画两个框
+                    cv.DebugDragShape(new Point(60, 60), new Point(300, 150));
+                    cv.Ink = Color.FromArgb(0, 132, 255);
+                    cv.DebugDragShape(new Point(360, 200), new Point(600, 300));
+                    int before = cv.ShapeCount;
+                    // 点回第一个框的左边线上：应该选中它，而不是新建
+                    bool hit = cv.DebugClick(new Point(60, 100));
+                    string sel0 = cv.SelectedInfo;
+                    int after = cv.ShapeCount;
+                    // 改颜色 + 改线宽
+                    cv.ApplyColor(Color.FromArgb(0, 190, 120));
+                    cv.ApplyWidth(7);
+                    string sel1 = cv.SelectedInfo;
+                    using (Bitmap r = cv.RenderWithSelection())
+                    {
+                        string p = Path.Combine(dir, "效果_框线编辑.png");
+                        r.Save(p, ImageFormat.Png);
+                        TrayContext.Log("annot selftest: hit=" + hit + " count " + before + "->" + after
+                            + " sel0=[" + sel0 + "] sel1=[" + sel1 + "] saved=" + p);
+                    }
+                    // 删除 + 撤销
+                    bool del = cv.DeleteSelected();
+                    int left = cv.ShapeCount;
+                    cv.Undo();
+                    int back = cv.ShapeCount;
+                    TrayContext.Log("annot selftest: delete=" + del + " left=" + left + " undo=" + back + " expect 2/1/2");
+
+                    // 走工具栏：选中框线后点色块 / 线宽点，应该改的是选中对象
+                    using (Bitmap shot2 = MakeDemoShot())
+                    using (EditorForm ed = new EditorForm(shot2, Rectangle.Empty, false))
+                    {
+                        ToolbarForm bar = new ToolbarForm(ed);
+                        bar.Show();
+                        ed.Canvas.Tool = Tool.Rect;
+                        ed.Canvas.DebugDragShape(new Point(80, 60), new Point(320, 160));
+                        ed.Canvas.DebugClick(new Point(80, 100));
+                        ed.Canvas.ApplyColor(Color.FromArgb(255, 59, 48));
+                        string s0 = ed.Canvas.SelectedInfo;
+                        bar.DebugClickSwatch(2);      // 橙色
+                        bar.DebugClickWidth(2);       // 7 像素
+                        string s2 = ed.Canvas.SelectedInfo;
+                        TrayContext.Log("annot toolbar selftest: before=[" + s0 + "] after=[" + s2 + "]");
+                        bar.Close();
+                    }
+                }
+                return;
+            }
+            if (mode == "--trim-selftest")
+            {
+                string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                using (Bitmap src = new Bitmap(600, 800))
+                {
+                    using (Graphics g = Graphics.FromImage(src))
+                    {
+                        g.Clear(Color.White);
+                        using (SolidBrush b = new SolidBrush(Color.FromArgb(30, 60, 110)))
+                            g.FillRectangle(b, 80, 140, 440, 520);
+                    }
+                    int t, b2, l, r;
+                    Bitmap tr = Engine.TrimWhiteBorders(src, out t, out b2, out l, out r);
+                    string p = Path.Combine(dir, "selftest_trim.png");
+                    tr.Save(p, ImageFormat.Png);
+                    TrayContext.Log("trim selftest: " + src.Width + "x" + src.Height + " -> " + tr.Width + "x" + tr.Height
+                        + " top=" + t + " bottom=" + b2 + " left=" + l + " right=" + r + " expect 440x520 saved=" + p);
+                    if (tr != src) tr.Dispose();
+                }
+                return;
+            }
+            if (mode == "--split-selftest")
+            {
+                StringBuilder sb = new StringBuilder();
+                foreach (Screen sc in Screen.AllScreens) sb.Append(sc.Bounds).Append(" ");
+                TrayContext.Log("split selftest: screens=" + Screen.AllScreens.Length + " " + sb.ToString().Trim());
+                using (SnipOverlay ov = new SnipOverlay(null, null, true))
+                {
+                    Rectangle vs = SystemInformation.VirtualScreen;
+                    // 从第一块屏中间往右拖到很远：应该被夹在本屏内，不跨屏
+                    Point a = new Point(200, 300);
+                    Rectangle got = ov.DebugDrag(a, new Point(vs.Width - 10, 700));
+                    Screen first = Screen.FromPoint(new Point(vs.Left + a.X, vs.Top + a.Y));
+                    Rectangle expect = Rectangle.FromLTRB(200, 300, first.Bounds.Width - 1, 700);
+                    TrayContext.Log("split selftest: drag=" + got + " expect=" + expect + " ok="
+                        + (got == expect));
+                }
+                using (SnipOverlay ov2 = new SnipOverlay(null, null, false))
+                {
+                    Rectangle vs = SystemInformation.VirtualScreen;
+                    Rectangle got2 = ov2.DebugDrag(new Point(200, 300), new Point(vs.Width - 10, 700));
+                    TrayContext.Log("split selftest: no-split drag=" + got2 + " (应可跨屏)");
+                }
+                return;
+            }
+            if (mode == "--about-selftest")
+            {
+                string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                using (AboutForm f = new AboutForm())
+                {
+                    f.Show();
+                    Application.DoEvents();
+                    Application.DoEvents();
+                    using (Bitmap b = new Bitmap(f.Width, f.Height))
+                    {
+                        f.DrawToBitmap(b, new Rectangle(0, 0, f.Width, f.Height));
+                        string p = Path.Combine(dir, "效果_关于.png");
+                        b.Save(p, ImageFormat.Png);
+                        TrayContext.Log("about selftest: " + b.Width + "x" + b.Height + " saved=" + p);
+                    }
+                    f.Close();
                 }
                 return;
             }
