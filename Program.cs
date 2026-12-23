@@ -36,8 +36,50 @@ namespace SnapPaste
         [DllImport("user32.dll")]
         public static extern void mouse_event(uint dwFlags, uint dx, uint dy, int dwData, UIntPtr dwExtraInfo);
 
+        // ---- 窗口自动识别用 ----
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumWindows(EnumWindowsProc proc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetWindowTextLength(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder buf, int max);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hWnd, int index);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out RECT value, int size);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT { public int X; public int Y; }
+
+        public const int GWL_EXSTYLE = -20;
+        public const int WS_EX_TOOLWINDOW = 0x00000080;
+        public const int WS_EX_NOACTIVATE = 0x08000000;
+        public const uint GA_ROOT = 2;
+        public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
 
         public const int WM_HOTKEY = 0x0312;
         public const uint MOD_ALT = 0x0001;
@@ -48,7 +90,7 @@ namespace SnapPaste
         public const uint MOUSEEVENTF_WHEEL = 0x0800;
     }
 
-    enum Tool { None, Rect, Ellipse, Arrow, Pen, Mosaic, Text }
+    enum Tool { None, Rect, Ellipse, Arrow, Pen, Mosaic, Text, Number, Highlight, Picker }
 
     class Config
     {
@@ -934,15 +976,127 @@ namespace SnapPaste
         }
     }
 
+    // 延时截图：倒计时浮窗（不抢焦点，点一下取消）
+    class CountdownForm : Form
+    {
+        int leftSec;
+        System.Windows.Forms.Timer timer;
+        public bool Cancelled = true;
+
+        public CountdownForm(int seconds)
+        {
+            leftSec = Math.Max(1, seconds);
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            BackColor = Color.FromArgb(26, 26, 26);
+            DoubleBuffered = true;
+            Size = new Size(208, 138);
+            Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+            Location = new Point(wa.Left + (wa.Width - Width) / 2, wa.Top + 90);
+            Region old = Region;
+            Region = new Region(ToolbarForm.RoundRect(new Rectangle(0, 0, Width, Height), 14));
+            if (old != null) old.Dispose();
+
+            timer = new System.Windows.Forms.Timer();
+            timer.Interval = 1000;
+            timer.Tick += delegate
+            {
+                leftSec--;
+                if (leftSec <= 0)
+                {
+                    timer.Stop();
+                    Cancelled = false;
+                    Close();
+                    return;
+                }
+                Invalidate();
+            };
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            timer.Start();
+            TrayContext.Log("countdown started: " + leftSec + "s at " + Location);
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= Native.WS_EX_NOACTIVATE;
+                cp.ExStyle |= Native.WS_EX_TOOLWINDOW;
+                return cp;
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            Cancelled = true;
+            if (timer != null) timer.Stop();
+            TrayContext.Log("countdown cancelled by click");
+            Close();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Color.FromArgb(26, 26, 26));
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            string num = leftSec.ToString();
+            using (Font f = new Font("Segoe UI", 40f, FontStyle.Bold))
+            using (SolidBrush b = new SolidBrush(Color.White))
+            {
+                SizeF sz = g.MeasureString(num, f);
+                g.DrawString(num, f, b, (Width - sz.Width) / 2f, 6);
+            }
+            using (Font f2 = new Font("Microsoft YaHei", 9.5f))
+            using (SolidBrush b2 = new SolidBrush(Color.FromArgb(225, 225, 225)))
+            {
+                string s = "秒后开始框选";
+                SizeF sz2 = g.MeasureString(s, f2);
+                g.DrawString(s, f2, b2, (Width - sz2.Width) / 2f, 84);
+            }
+            using (Font f3 = new Font("Microsoft YaHei", 8f))
+            using (SolidBrush b3 = new SolidBrush(Color.FromArgb(150, 150, 150)))
+            {
+                string s3 = "点这里取消";
+                SizeF sz3 = g.MeasureString(s3, f3);
+                g.DrawString(s3, f3, b3, (Width - sz3.Width) / 2f, Height - 24);
+            }
+            using (Pen p = new Pen(Color.FromArgb(60, 255, 255, 255), 1f))
+                g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (timer != null) timer.Dispose();
+            base.OnFormClosed(e);
+        }
+    }
+
     class SnipOverlay : Form
     {
         Rectangle vs;
         Point p0;
         Point cur;
         bool dragging;
+        bool pressed;
         Rectangle sel;
         Bitmap desk;
         MagnifierForm mag;
+        List<Rectangle> wins;          // 悬停时可选中的窗口矩形（本地坐标，按 Z 序从上到下）
+        Rectangle hoverWin = Rectangle.Empty;
         const int MAG_CELL = 21;   // 取 21×21 像素
         const int MAG_ZOOM = 6;    // 放大 6 倍
         const int MAG_GAP = 18;
@@ -955,8 +1109,23 @@ namespace SnapPaste
         }
 
         public SnipOverlay(Bitmap deskShot)
+            : this(deskShot, null)
+        {
+        }
+
+        public SnipOverlay(Bitmap deskShot, List<Rectangle> windows)
         {
             desk = deskShot;
+            wins = new List<Rectangle>();
+            if (windows != null)
+            {
+                foreach (Rectangle r in windows)
+                {
+                    Rectangle c = r;
+                    c.Offset(-SystemInformation.VirtualScreen.Left, -SystemInformation.VirtualScreen.Top);
+                    wins.Add(c);
+                }
+            }
             vs = SystemInformation.VirtualScreen;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -971,11 +1140,11 @@ namespace SnapPaste
             KeyPreview = true;
         }
 
-        void ApplyHole()
+        void ApplyHole(Rectangle hole)
         {
-            if (sel.Width <= 0 || sel.Height <= 0) return;
+            if (hole.Width <= 0 || hole.Height <= 0) return;
             Region nr = new Region(new Rectangle(0, 0, vs.Width, vs.Height));
-            nr.Exclude(sel);
+            nr.Exclude(hole);
             Region old = Region;
             Region = nr;
             if (old != null) old.Dispose();
@@ -1015,9 +1184,41 @@ namespace SnapPaste
             sel = Rectangle.FromLTRB(
                 Math.Min(p0.X, cur.X), Math.Min(p0.Y, cur.Y),
                 Math.Max(p0.X, cur.X), Math.Max(p0.Y, cur.Y));
-            ApplyHole();
+            ApplyHole(sel);
             UpdateMagnifier();
             Invalidate();
+        }
+
+        // 鼠标没按下时：高亮光标下的那个窗口，点一下就能整窗选中
+        void UpdateHover()
+        {
+            Rectangle hit = Rectangle.Empty;
+            for (int i = 0; i < wins.Count; i++)
+            {
+                if (wins[i].Contains(cur)) { hit = wins[i]; break; }
+            }
+            // 悬停时不能挖洞：挖了洞这块区域就不属于遮罩窗，鼠标会直接穿透到下面的窗口，
+            // 既点不中、也拖不了框。所以只画高亮框，选中之后由编辑器显示原图
+            ResetHole();
+            if (hit == hoverWin) return;
+            hoverWin = hit;
+            Cursor = hit.Width > 0 ? Cursors.Hand : Cursors.Cross;
+            Invalidate();
+        }
+
+        void ResetHole()
+        {
+            Region old = Region;
+            Region = new Region(new Rectangle(0, 0, vs.Width, vs.Height));
+            if (old != null) old.Dispose();
+        }
+
+        // 自测用：给一个本地坐标，返回能命中的窗口矩形
+        public Rectangle DebugHover(Point local)
+        {
+            cur = local;
+            UpdateHover();
+            return hoverWin;
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -1031,22 +1232,33 @@ namespace SnapPaste
             if (e.Button != MouseButtons.Left) return;
             p0 = e.Location;
             cur = e.Location;
-            dragging = true;
+            pressed = true;
+            dragging = false;
             sel = Rectangle.Empty;
-            UpdateMagnifier();
             Invalidate();
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
-            if (!dragging) return;
             cur = e.Location;
-            RecalcSel();
+            if (!pressed)
+            {
+                UpdateHover();
+                return;
+            }
+            // 位移超过 3 像素才算拖框，否则松手时按“整窗选中”处理
+            if (!dragging && (Math.Abs(cur.X - p0.X) > 3 || Math.Abs(cur.Y - p0.Y) > 3))
+            {
+                dragging = true;
+                hoverWin = Rectangle.Empty;
+            }
+            if (dragging) RecalcSel();
         }
 
         void Finish()
         {
             dragging = false;
+            pressed = false;
             HideMagnifier();
             if (sel.Width < 4 || sel.Height < 4)
             {
@@ -1060,10 +1272,35 @@ namespace SnapPaste
             Close();
         }
 
+        void Finish(Rectangle r)
+        {
+            dragging = false;
+            pressed = false;
+            HideMagnifier();
+            if (r.Width < 4 || r.Height < 4) Cancelled = true;
+            else
+            {
+                Result = r;
+                Cancelled = false;
+            }
+            Close();
+        }
+
         protected override void OnMouseUp(MouseEventArgs e)
         {
-            if (!dragging) return;
-            Finish();
+            if (!pressed) return;
+            if (dragging)
+            {
+                Finish();
+                return;
+            }
+            // 只点了一下：有窗口就整窗选中，没有就继续等用户拖框
+            if (hoverWin.Width > 0) Finish(hoverWin);
+            else
+            {
+                pressed = false;
+                Invalidate();
+            }
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -1110,24 +1347,50 @@ namespace SnapPaste
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            if (sel.Width <= 0 || sel.Height <= 0) return;
             e.Graphics.SmoothingMode = SmoothingMode.None;
+            if (hoverWin.Width > 0 && !dragging)
+            {
+                Rectangle hr = new Rectangle(hoverWin.Left - 1, hoverWin.Top - 1, hoverWin.Width + 1, hoverWin.Height + 1);
+                using (Pen pen = new Pen(Color.FromArgb(255, 0, 208, 176), 2))
+                {
+                    e.Graphics.DrawRectangle(pen, hr);
+                }
+                // 四角加粗，暗背景上也能一眼看出框住的是哪个窗口
+                using (Pen cp = new Pen(Color.White, 3f))
+                {
+                    int L = 18;
+                    e.Graphics.DrawLine(cp, hr.Left, hr.Top, hr.Left + L, hr.Top);
+                    e.Graphics.DrawLine(cp, hr.Left, hr.Top, hr.Left, hr.Top + L);
+                    e.Graphics.DrawLine(cp, hr.Right, hr.Top, hr.Right - L, hr.Top);
+                    e.Graphics.DrawLine(cp, hr.Right, hr.Top, hr.Right, hr.Top + L);
+                    e.Graphics.DrawLine(cp, hr.Left, hr.Bottom, hr.Left + L, hr.Bottom);
+                    e.Graphics.DrawLine(cp, hr.Left, hr.Bottom, hr.Left, hr.Bottom - L);
+                    e.Graphics.DrawLine(cp, hr.Right, hr.Bottom, hr.Right - L, hr.Bottom);
+                    e.Graphics.DrawLine(cp, hr.Right, hr.Bottom, hr.Right, hr.Bottom - L);
+                }
+                DrawLabel(e.Graphics, hoverWin, "单击选中窗口　" + hoverWin.Width + " × " + hoverWin.Height, true);
+            }
+            if (sel.Width <= 0 || sel.Height <= 0) return;
             using (Pen pen = new Pen(Color.FromArgb(255, 0, 153, 255), 2))
             {
                 e.Graphics.DrawRectangle(pen, sel.Left - 1, sel.Top - 1, sel.Width + 1, sel.Height + 1);
             }
-            string t = sel.Width + " × " + sel.Height;
+            DrawLabel(e.Graphics, sel, sel.Width + " × " + sel.Height, false);
+        }
+
+        void DrawLabel(Graphics g, Rectangle r, string t, bool above)
+        {
             using (Font f = new Font("Microsoft YaHei", 9f))
             {
-                SizeF sz = e.Graphics.MeasureString(t, f);
-                float tx = sel.Left;
-                float ty = sel.Top - sz.Height - 8;
-                if (ty < 0) ty = sel.Bottom + 8;
+                SizeF sz = g.MeasureString(t, f);
+                float tx = r.Left;
+                float ty = r.Top - sz.Height - 8;
+                if (ty < 0) ty = r.Bottom + 8;
                 using (SolidBrush b = new SolidBrush(Color.FromArgb(220, 20, 20, 20)))
                 {
-                    e.Graphics.FillRectangle(b, tx, ty, sz.Width + 10, sz.Height + 4);
+                    g.FillRectangle(b, tx, ty, sz.Width + 10, sz.Height + 4);
                 }
-                e.Graphics.DrawString(t, f, Brushes.White, tx + 5, ty + 2);
+                g.DrawString(t, f, Brushes.White, tx + 5, ty + 2);
             }
         }
     }
@@ -1845,6 +2108,7 @@ namespace SnapPaste
         public Tool Tool = Tool.None;
         public Color Ink = Color.FromArgb(255, 59, 48);
         public int InkWidth = 4;
+        public float TextPt = 22f;     // 文字字号（磅），工具栏可选
 
         List<UndoState> undo = new List<UndoState>();
         const int MaxUndo = 20;
@@ -1855,6 +2119,12 @@ namespace SnapPaste
         TextBox editor;
         TextAnno dragging;
         Point dragStart, dragOrigin;
+
+        Bitmap hlLayer;          // 高亮笔的半透明图层：拖动时画在这上面，松手才合进主图
+        int nextNumber = 1;      // 序号标记的下一个编号
+        Point pickPt;            // 取色器当前光标位置
+        bool pickCopied;         // 取色器：刚复制过色值，提示里换成“已复制”
+        string pickCopiedText = "";
 
         public CanvasBox(Bitmap img)
         {
@@ -1887,6 +2157,7 @@ namespace SnapPaste
         public void Undo()
         {
             if (undo.Count == 0) return;
+            DropStroke();
             UndoState last = undo[undo.Count - 1];
             undo.RemoveAt(undo.Count - 1);
             Bitmap old = Image;
@@ -1906,8 +2177,10 @@ namespace SnapPaste
         public void SetImage(Bitmap img)
         {
             ClearUndo();
+            DropStroke();
             texts.Clear();
             dragging = null;
+            nextNumber = 1;
             Bitmap old = Image;
             Image = img;
             if (old != null) old.Dispose();
@@ -1915,7 +2188,7 @@ namespace SnapPaste
             Invalidate();
         }
 
-        float FontPt { get { return 12f + InkWidth * 2f; } }
+        float FontPt { get { return TextPt > 0 ? TextPt : 12f + InkWidth * 2f; } }
 
         static void DrawAnno(Graphics g, TextAnno t)
         {
@@ -1942,6 +2215,7 @@ namespace SnapPaste
             using (Graphics g = Graphics.FromImage(outp))
             {
                 g.DrawImageUnscaled(Image, 0, 0);
+                if (hlLayer != null) g.DrawImageUnscaled(hlLayer, 0, 0);
                 foreach (TextAnno t in texts) DrawAnno(g, t);
             }
             return outp;
@@ -1953,6 +2227,7 @@ namespace SnapPaste
             e.Graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
             e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
             e.Graphics.DrawImageUnscaled(Image, 0, 0);
+            if (hlLayer != null) e.Graphics.DrawImageUnscaled(hlLayer, 0, 0);
             foreach (TextAnno t in texts) DrawAnno(e.Graphics, t);
             if (dragging != null)
             {
@@ -1971,6 +2246,49 @@ namespace SnapPaste
             using (Pen border = new Pen(Color.FromArgb(90, 0, 0, 0)))
             {
                 e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+            }
+            if (Tool == Tool.Picker) DrawPickerHud(e.Graphics);
+        }
+
+        // 取色器的跟随提示：色块 + HEX + RGB
+        public void DrawPickerHud(Graphics g)
+        {
+            if (Image == null) return;
+            int x = Math.Max(0, Math.Min(pickPt.X, Image.Width - 1));
+            int y = Math.Max(0, Math.Min(pickPt.Y, Image.Height - 1));
+            Color c = Image.GetPixel(x, y);
+            string hex = "#" + c.R.ToString("X2") + c.G.ToString("X2") + c.B.ToString("X2");
+
+            const int W = 214;
+            const int H = 58;
+            int hx = pickPt.X + 18;
+            int hy = pickPt.Y + 18;
+            if (hx + W > Width) hx = pickPt.X - 18 - W;
+            if (hy + H > Height) hy = pickPt.Y - 18 - H;
+            if (hx < 0) hx = 0;
+            if (hy < 0) hy = 0;
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath path = ToolbarForm.RoundRect(new Rectangle(hx, hy, W, H), 7))
+            using (SolidBrush bg = new SolidBrush(Color.FromArgb(238, 28, 28, 28)))
+            {
+                g.FillPath(bg, path);
+                using (Pen p = new Pen(Color.FromArgb(70, 255, 255, 255), 1f)) g.DrawPath(p, path);
+            }
+            Rectangle sw = new Rectangle(hx + 10, hy + 12, 32, 32);
+            using (SolidBrush sb = new SolidBrush(c)) g.FillRectangle(sb, sw);
+            using (Pen sp = new Pen(Color.FromArgb(160, 255, 255, 255), 1f)) g.DrawRectangle(sp, sw);
+
+            using (Font fh = new Font("Consolas", 11f, FontStyle.Bold))
+            using (Font fr = new Font("Microsoft YaHei", 7.6f))
+            using (SolidBrush bb = new SolidBrush(Color.White))
+            {
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                g.DrawString(hex, fh, bb, hx + 50, hy + 8);
+                if (pickCopied)
+                    g.DrawString("已复制 " + pickCopiedText, fr, new SolidBrush(Color.FromArgb(0, 214, 143)), hx + 50, hy + 33);
+                else
+                    g.DrawString("左键复制 HEX　右键复制 RGB", fr, new SolidBrush(Color.FromArgb(185, 185, 185)), hx + 50, hy + 33);
             }
         }
 
@@ -2052,9 +2370,129 @@ namespace SnapPaste
             }
         }
 
+        public void SetPickPoint(Point p) { pickPt = p; Invalidate(); }
+
+        public void PreparePicker()
+        {
+            if (Image == null) return;
+            pickPt = new Point(Image.Width / 2, Image.Height / 2);
+            pickCopied = false;
+            Cursor = Cursors.Cross;
+            Invalidate();
+        }
+
+        // ---- 高亮笔：半透明图层，松手才合进主图 ----
+
+        void StrokeHighlight(Point a, Point b)
+        {
+            if (hlLayer == null) return;
+            int w = Math.Max(10, InkWidth * 4);
+            using (Graphics g = Graphics.FromImage(hlLayer))
+            using (Pen pen = new Pen(Color.FromArgb(105, Ink.R, Ink.G, Ink.B), w))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                if (a == b) g.DrawLine(pen, a.X, a.Y, a.X + 1, a.Y);
+                else g.DrawLine(pen, a, b);
+            }
+        }
+
+        void CommitStroke()
+        {
+            if (hlLayer == null) return;
+            using (Graphics g = Graphics.FromImage(Image))
+            {
+                g.DrawImageUnscaled(hlLayer, 0, 0);
+            }
+            DropStroke();
+        }
+
+        void DropStroke()
+        {
+            if (hlLayer == null) return;
+            hlLayer.Dispose();
+            hlLayer = null;
+        }
+
+        // ---- 序号标记：点一下落一个带编号的圆点，编号自动递增 ----
+
+        void PlaceNumber(Point p)
+        {
+            if (Image == null) return;
+            if (p.X < 0 || p.Y < 0 || p.X >= Image.Width || p.Y >= Image.Height) return;
+            PushUndo();
+            int radius = 11 + InkWidth * 2;
+            int n = nextNumber;
+            using (Graphics g = Graphics.FromImage(Image))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (SolidBrush b = new SolidBrush(Ink))
+                    g.FillEllipse(b, p.X - radius, p.Y - radius, radius * 2, radius * 2);
+                using (Pen wp = new Pen(Color.FromArgb(235, 255, 255, 255), 1.6f))
+                    g.DrawEllipse(wp, p.X - radius, p.Y - radius, radius * 2, radius * 2);
+                string s = n.ToString();
+                using (Font f = new Font("Arial", radius * 0.95f, FontStyle.Bold))
+                using (SolidBrush tb = new SolidBrush(Color.White))
+                {
+                    SizeF sz = g.MeasureString(s, f);
+                    g.DrawString(s, f, tb, p.X - sz.Width / 2f, p.Y - sz.Height / 2f);
+                }
+            }
+            nextNumber = n + 1;
+            TrayContext.Log("number placed: " + n + " at " + p);
+            Invalidate();
+        }
+
+        public int NextNumber { get { return nextNumber; } }
+
+        // ---- 取色器 ----
+
+        void CopyPickColor(bool rgbOnly)
+        {
+            if (Image == null) return;
+            int x = Math.Max(0, Math.Min(pickPt.X, Image.Width - 1));
+            int y = Math.Max(0, Math.Min(pickPt.Y, Image.Height - 1));
+            Color c = Image.GetPixel(x, y);
+            string s = rgbOnly
+                ? (c.R + ", " + c.G + ", " + c.B)
+                : ("#" + c.R.ToString("X2") + c.G.ToString("X2") + c.B.ToString("X2"));
+            bool ok = true;
+            try { Clipboard.SetText(s); }
+            catch (Exception ex)
+            {
+                ok = false;
+                TrayContext.Log("picker clipboard failed: " + ex.Message);
+            }
+            pickCopied = ok;
+            pickCopiedText = ok ? s : "复制失败";
+            TrayContext.Log("picker copy " + (rgbOnly ? "rgb=" : "hex=") + s + " at " + x + "," + y + " ok=" + ok);
+            Invalidate();
+        }
+
+        // 自测用：不走剪贴板，直接取某点的色值文本
+        public string PickTextAt(Point p, bool rgbOnly)
+        {
+            if (Image == null) return "";
+            int x = Math.Max(0, Math.Min(p.X, Image.Width - 1));
+            int y = Math.Max(0, Math.Min(p.Y, Image.Height - 1));
+            Color c = Image.GetPixel(x, y);
+            return rgbOnly
+                ? (c.R + ", " + c.G + ", " + c.B)
+                : ("#" + c.R.ToString("X2") + c.G.ToString("X2") + c.B.ToString("X2"));
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             CommitText();
+            // 取色器：左键复制 HEX，右键复制 RGB；不落笔
+            if (Tool == Tool.Picker && (e.Button == MouseButtons.Left || e.Button == MouseButtons.Right))
+            {
+                pickPt = e.Location;
+                CopyPickColor(e.Button == MouseButtons.Right);
+                return;
+            }
             if (e.Button != MouseButtons.Left) return;
             if (Tool == Tool.None) return;
             p0 = e.Location;
@@ -2074,6 +2512,20 @@ namespace SnapPaste
                     }
                 }
                 Invalidate();
+            }
+            else if (Tool == Tool.Highlight)
+            {
+                // 高亮：拖动画在半透明图层上，松手才合进主图，避免来回涂抹叠色
+                PushUndo();
+                DropStroke();
+                hlLayer = new Bitmap(Image.Width, Image.Height, PixelFormat.Format32bppArgb);
+                StrokeHighlight(p0, p0);
+                Invalidate();
+            }
+            else if (Tool == Tool.Number)
+            {
+                drawing = false;
+                PlaceNumber(p0);
             }
             else if (Tool == Tool.Text)
             {
@@ -2101,6 +2553,13 @@ namespace SnapPaste
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
+            if (Tool == Tool.Picker && Image != null && e.Button == MouseButtons.None)
+            {
+                pickPt = e.Location;
+                pickCopied = false;
+                Invalidate();
+                return;
+            }
             if (dragging != null)
             {
                 int nx = dragOrigin.X + (e.X - dragStart.X);
@@ -2115,6 +2574,14 @@ namespace SnapPaste
                 {
                     Cursor = HitText(e.Location) != null ? Cursors.SizeAll : Cursors.Cross;
                 }
+                else if (Tool == Tool.Highlight) Cursor = Cursors.Cross;
+                return;
+            }
+            if (Tool == Tool.Highlight)
+            {
+                StrokeHighlight(p0, e.Location);
+                p0 = e.Location;
+                Invalidate();
                 return;
             }
             if (Tool == Tool.Pen)
@@ -2154,6 +2621,12 @@ namespace SnapPaste
             }
             if (!drawing) return;
             drawing = false;
+            if (Tool == Tool.Highlight)
+            {
+                CommitStroke();
+                Invalidate();
+                return;
+            }
             if (Tool == Tool.Rect || Tool == Tool.Ellipse || Tool == Tool.Arrow)
             {
                 Rectangle r = RectFrom(p0, e.Location);
@@ -2790,6 +3263,85 @@ namespace SnapPaste
         }
     }
 
+    // 工具栏按钮的悬停提示：独立小窗，不抢焦点
+    class TipForm : Form
+    {
+        string text = "";
+
+        public TipForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            BackColor = Color.FromArgb(38, 38, 38);
+            DoubleBuffered = true;
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= Native.WS_EX_NOACTIVATE;
+                cp.ExStyle |= Native.WS_EX_TOOLWINDOW;
+                return cp;
+            }
+        }
+
+        public void ShowTip(string t, Rectangle anchor, Rectangle screen, Rectangle belowOf)
+        {
+            text = t;
+            int w, h;
+            using (Font f = new Font("Microsoft YaHei", 9f))
+            using (Bitmap tmp = new Bitmap(1, 1))
+            using (Graphics g = Graphics.FromImage(tmp))
+            {
+                SizeF sz = g.MeasureString(t, f);
+                w = (int)Math.Ceiling(sz.Width) + 20;
+                h = (int)Math.Ceiling(sz.Height) + 11;
+            }
+            Size = new Size(w, h);
+            Region old = Region;
+            Region = new Region(ToolbarForm.RoundRect(new Rectangle(0, 0, w, h), 6));
+            if (old != null) old.Dispose();
+
+            int x = anchor.Left + (anchor.Width - w) / 2;
+            int y = anchor.Top - h - 8;
+            // 上方放不下就放到整个工具栏下面，而不是压在样式行上
+            if (y < screen.Top + 2) y = belowOf.Bottom + 8;
+            if (x < screen.Left + 2) x = screen.Left + 2;
+            if (x + w > screen.Right) x = screen.Right - w - 2;
+            Location = new Point(x, y);
+            if (!Visible) Show();
+            Invalidate();
+        }
+
+        public void HideTip()
+        {
+            if (Visible) Hide();
+        }
+
+        public bool TipVisible { get { return Visible; } }
+
+        public string CurrentText { get { return text; } }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Color.FromArgb(38, 38, 38));
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            using (Font f = new Font("Microsoft YaHei", 9f))
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(242, 242, 242)))
+                g.DrawString(text, f, b, 10, 5);
+        }
+    }
+
     class ToolbarForm : Form
     {
         EditorForm owner;
@@ -2814,7 +3366,9 @@ namespace SnapPaste
         public int ButtonCount { get { return btns.Count; } }
         List<Rectangle> widthDots = new List<Rectangle>();
         List<Rectangle> swatches = new List<Rectangle>();
+        List<Rectangle> textChips = new List<Rectangle>();
         int[] widths = new int[] { 2, 4, 7 };
+        float[] textPts = new float[] { 16f, 22f, 30f };
         Color[] colors = new Color[] {
             Color.FromArgb(10,132,255), Color.FromArgb(255,204,0), Color.FromArgb(255,138,0),
             Color.FromArgb(43,43,43), Color.FromArgb(255,255,255), Color.FromArgb(255,59,48)
@@ -2823,6 +3377,15 @@ namespace SnapPaste
         int hoverIdx = -1;
         Point dragStart;
         bool dragging;
+
+        // 按钮悬停提示：自己画一个小窗，不用 ToolTip 控件（无焦点窗口里不弹）
+        TipForm tip;
+        System.Windows.Forms.Timer tipTimer;
+        string tipText = "";
+        Rectangle tipAnchor;
+        int tipSeq;
+
+        public float TextPt = 22f;
 
         public ToolbarForm(EditorForm ed)
         {
@@ -2835,12 +3398,62 @@ namespace SnapPaste
             DoubleBuffered = true;
             KeyPreview = true;
             BuildLayout();
+
+            tipTimer = new System.Windows.Forms.Timer();
+            tipTimer.Interval = 380;
+            tipTimer.Tick += delegate
+            {
+                tipTimer.Stop();
+                ShowTipNow();
+            };
+        }
+
+        void ShowTipNow()
+        {
+            if (dragging || tipSeq == 0 || tipText.Length == 0) return;
+            if (tip == null || tip.IsDisposed) tip = new TipForm();
+            Rectangle anchor = new Rectangle(Left + tipAnchor.X, Top + tipAnchor.Y, tipAnchor.Width, tipAnchor.Height);
+            Rectangle bar = new Rectangle(Left, Top, Width, Height);
+            tip.ShowTip(tipText, anchor, Screen.FromControl(this).WorkingArea, bar);
+        }
+
+        void HideTip()
+        {
+            tipSeq = 0;
+            if (tipTimer != null) tipTimer.Stop();
+            if (tip != null && !tip.IsDisposed) tip.HideTip();
+        }
+
+        // 自测用：直接把某个按钮的提示弹出来
+        public void DebugTip(string text, int btnIndex)
+        {
+            Rectangle a = new Rectangle(PAD, 7, BTN, BTN);
+            if (btnIndex >= 0 && btnIndex < btns.Count) a = btns[btnIndex].Rect;
+            tipText = text;
+            tipAnchor = a;
+            tipSeq = 1;
+            ShowTipNow();
+        }
+
+        // 换了一个要提示的控件：重置计时，免得刚划过一串按钮就弹出一堆
+        void SetTip(Rectangle anchor, string text)
+        {
+            if (text == tipText && anchor == tipAnchor && tipSeq != 0) return;
+            tipText = text;
+            tipAnchor = anchor;
+            tipSeq++;
+            if (tip != null && !tip.IsDisposed) tip.HideTip();
+            if (tipTimer != null)
+            {
+                tipTimer.Stop();
+                if (text.Length > 0) tipTimer.Start();
+            }
         }
 
         void BuildLayout()
         {
             int x = PAD;
-            string[] group1 = new string[] { "rect", "ellipse", "arrow", "pen", "mosaic", "text" };
+            string[] group1 = new string[] { "rect", "ellipse", "arrow", "pen", "highlight", "mosaic", "text", "number", "picker" };
             foreach (string k in group1)
             {
                 btns.Add(new Btn { Kind = k, Rect = new Rectangle(x, 7, BTN, BTN) });
@@ -2884,9 +3497,15 @@ namespace SnapPaste
                 swatches.Add(new Rectangle(sx, STYLE_TOP + 8, 18, 18));
                 sx += 26;
             }
+            sx += 4;
+            for (int i = 0; i < textPts.Length; i++)
+            {
+                textChips.Add(new Rectangle(sx, STYLE_TOP + 5, 30, 24));
+                sx += 30;
+            }
             sx += PAD - 8;
 
-            Size size = new Size(x, STYLE_TOP + STYLE_H + 2);
+            Size size = new Size(Math.Max(x, StyleWidth() + PAD - 4), STYLE_TOP + STYLE_H + 2);
             ClientSize = size;
             Region = BuildRegion(size);
         }
@@ -2904,7 +3523,7 @@ namespace SnapPaste
 
         int StyleWidth()
         {
-            int w = PAD + widths.Length * 26 + 6 + colors.Length * 26 + 4;
+            int w = PAD + widths.Length * 26 + 6 + colors.Length * 26 + 4 + textPts.Length * 30 + 4;
             return w;
         }
 
@@ -2986,11 +3605,32 @@ namespace SnapPaste
                 using (Pen p2 = new Pen(sel ? Color.FromArgb(0, 184, 110) : Color.FromArgb(210, 210, 210), sel ? 2f : 1f))
                     g.DrawPath(p2, sp2);
             }
+
+            // 文字字号：A 由小到大
+            for (int i = 0; i < textPts.Length; i++)
+            {
+                Rectangle box = textChips[i];
+                bool sel = Math.Abs(TextPt - textPts[i]) < 0.5f;
+                if (sel)
+                {
+                    using (GraphicsPath sp = RoundRect(new Rectangle(box.X, box.Y, box.Width, box.Height), 6))
+                    using (Pen p = new Pen(Color.FromArgb(0, 184, 110), 1.6f))
+                        g.DrawPath(p, sp);
+                }
+                float fs = 8f + i * 3.5f;
+                using (Font f = new Font("Arial", fs, FontStyle.Bold))
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(70, 70, 70)))
+                {
+                    SizeF sz = g.MeasureString("A", f);
+                    g.DrawString("A", f, b, box.X + (box.Width - sz.Width) / 2, box.Y + (box.Height - sz.Height) / 2);
+                }
+            }
         }
 
         bool IsToolKind(string k)
         {
-            return k == "rect" || k == "ellipse" || k == "arrow" || k == "pen" || k == "mosaic" || k == "text";
+            return k == "rect" || k == "ellipse" || k == "arrow" || k == "pen" || k == "mosaic"
+                || k == "text" || k == "number" || k == "highlight" || k == "picker";
         }
 
         Tool ToolOf(string k)
@@ -3003,8 +3643,37 @@ namespace SnapPaste
                 case "pen": return Tool.Pen;
                 case "mosaic": return Tool.Mosaic;
                 case "text": return Tool.Text;
+                case "number": return Tool.Number;
+                case "highlight": return Tool.Highlight;
+                case "picker": return Tool.Picker;
             }
             return Tool.None;
+        }
+
+        // 每个按钮的一句话说明（悬停提示用）
+        public static string TipOf(string k)
+        {
+            switch (k)
+            {
+                case "rect": return "矩形";
+                case "ellipse": return "椭圆";
+                case "arrow": return "箭头";
+                case "pen": return "画笔";
+                case "highlight": return "高亮笔";
+                case "mosaic": return "马赛克";
+                case "text": return "文字";
+                case "number": return "序号（点一下加 1）";
+                case "picker": return "取色器";
+                case "scroll": return "滚动截图";
+                case "ocr": return "识别文字";
+                case "translate": return "翻译";
+                case "undo": return "撤销 Ctrl+Z";
+                case "saveas": return "另存为 Ctrl+S";
+                case "pin": return "贴图";
+                case "close": return "退出 Esc";
+                case "done": return "完成 Ctrl+Enter";
+            }
+            return "";
         }
 
         void DrawIcon(Graphics g, string kind, Rectangle cell, bool active)
@@ -3064,6 +3733,59 @@ namespace SnapPaste
                         {
                             SizeF sz = g.MeasureString("T", f);
                             g.DrawString("T", f, b, r.X + (20 - sz.Width) / 2, r.Y + (20 - sz.Height) / 2);
+                        }
+                        break;
+                    case "highlight":
+                        {
+                            PointF[] band = {
+                                new PointF(r.X + 2, r.Y + 14),
+                                new PointF(r.X + 11, r.Y + 1),
+                                new PointF(r.X + 17, r.Y + 7),
+                                new PointF(r.X + 8, r.Y + 20)
+                            };
+                            using (SolidBrush hb = new SolidBrush(Color.FromArgb(80, c.R, c.G, c.B)))
+                                g.FillPolygon(hb, band);
+                            using (Pen hp = new Pen(c, 1.5f))
+                            {
+                                hp.LineJoin = LineJoin.Round;
+                                g.DrawPolygon(hp, band);
+                            }
+                            using (SolidBrush nb = new SolidBrush(c))
+                                g.FillPolygon(nb, new PointF[] {
+                                    new PointF(r.X + 1, r.Y + 21),
+                                    new PointF(r.X + 5, r.Y + 14),
+                                    new PointF(r.X + 9, r.Y + 18)
+                                });
+                        }
+                        break;
+                    case "number":
+                        g.DrawEllipse(pen, r.X + 2, r.Y + 2, 16, 16);
+                        using (SolidBrush nb = new SolidBrush(c))
+                        using (Font nf = new Font("Arial", 10f, FontStyle.Bold))
+                        {
+                            SizeF nsz = g.MeasureString("1", nf);
+                            g.DrawString("1", nf, nb, r.X + 10 - nsz.Width / 2, r.Y + 10 - nsz.Height / 2 + 1);
+                        }
+                        break;
+                    case "picker":
+                        {
+                            // 吸管：细管 + 顶部胶头 + 尖嘴
+                            using (Pen tp = new Pen(c, 1.6f))
+                            {
+                                g.DrawLine(tp, r.X + 6, r.Y + 15, r.X + 13, r.Y + 8);
+                                g.DrawLine(tp, r.X + 9, r.Y + 18, r.X + 16, r.Y + 11);
+                                g.DrawLine(tp, r.X + 6, r.Y + 15, r.X + 9, r.Y + 18);
+                                g.DrawLine(tp, r.X + 13, r.Y + 8, r.X + 16, r.Y + 11);
+                            }
+                            using (SolidBrush pb2 = new SolidBrush(c))
+                            {
+                                g.FillEllipse(pb2, r.X + 12, r.Y + 1, 7, 7);
+                                g.FillPolygon(pb2, new PointF[] {
+                                    new PointF(r.X + 1, r.Y + 21),
+                                    new PointF(r.X + 5, r.Y + 13),
+                                    new PointF(r.X + 10, r.Y + 18)
+                                });
+                            }
                         }
                         break;
                     case "scroll":
@@ -3178,17 +3900,54 @@ namespace SnapPaste
                 Location = new Point(Left + d.X, Top + d.Y);
                 return;
             }
-            int h = HitTest(e.Location);
-            if (h != hoverIdx)
+            UpdateHover(e.Location);
+        }
+
+        void UpdateHover(Point p)
+        {
+            int h = HitTest(p);
+            bool changed = h != hoverIdx;
+            hoverIdx = h;
+            if (changed) Invalidate();
+
+            bool hand = false;
+            string text = "";
+            Rectangle anchor = Rectangle.Empty;
+
+            if (h >= 0)
             {
-                hoverIdx = h;
-                Cursor = h >= 0 ? Cursors.Hand : Cursors.SizeAll;
-                Invalidate();
+                hand = true;
+                text = TipOf(btns[h].Kind);
+                anchor = btns[h].Rect;
             }
             for (int i = 0; i < widthDots.Count; i++)
-                if (widthDots[i].Contains(e.Location)) Cursor = Cursors.Hand;
+            {
+                if (!widthDots[i].Contains(p)) continue;
+                hand = true;
+                text = "线宽 " + widths[i] + " 像素";
+                anchor = widthDots[i];
+            }
             for (int i = 0; i < swatches.Count; i++)
-                if (swatches[i].Contains(e.Location)) Cursor = Cursors.Hand;
+            {
+                if (!swatches[i].Contains(p)) continue;
+                hand = true;
+                text = "颜色 " + ColorHex(colors[i]);
+                anchor = swatches[i];
+            }
+            for (int i = 0; i < textChips.Count; i++)
+            {
+                if (!textChips[i].Contains(p)) continue;
+                hand = true;
+                text = "文字字号 " + (int)textPts[i] + " 磅";
+                anchor = textChips[i];
+            }
+            Cursor = hand ? Cursors.Hand : Cursors.SizeAll;
+            SetTip(anchor, text);
+        }
+
+        static string ColorHex(Color c)
+        {
+            return "#" + c.R.ToString("X2") + c.G.ToString("X2") + c.B.ToString("X2");
         }
 
         protected override void OnMouseLeave(EventArgs e)
@@ -3198,12 +3957,14 @@ namespace SnapPaste
                 hoverIdx = -1;
                 Invalidate();
             }
+            HideTip();
             base.OnMouseLeave(e);
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
             if (e.Button != MouseButtons.Left) return;
+            HideTip();
             dragStart = new Point(e.X, e.Y);
             dragging = false;
 
@@ -3229,6 +3990,16 @@ namespace SnapPaste
                 {
                     Ink = colors[i];
                     owner.SetInk(Ink, InkWidth);
+                    Invalidate();
+                    return;
+                }
+            }
+            for (int i = 0; i < textChips.Count; i++)
+            {
+                if (textChips[i].Contains(e.Location))
+                {
+                    TextPt = textPts[i];
+                    owner.SetTextSize(TextPt);
                     Invalidate();
                     return;
                 }
@@ -3544,6 +4315,13 @@ namespace SnapPaste
         {
             canvas.CommitText();
             canvas.Tool = t;
+            if (t == Tool.Picker) canvas.PreparePicker();
+        }
+
+        public void SetTextSize(float pt)
+        {
+            canvas.CommitText();
+            canvas.TextPt = pt;
         }
 
         public void SetInk(Color c, int w)
@@ -3771,6 +4549,7 @@ namespace SnapPaste
             if (e.KeyCode == Keys.Escape) { CancelAndClose(); return; }
             if (e.Control && e.KeyCode == Keys.Z) { DoUndo(); return; }
             if (e.Control && e.KeyCode == Keys.S) { SaveAs(); return; }
+            if (e.Control && e.KeyCode == Keys.Enter) { Done(); return; }
             base.OnKeyDown(e);
         }
     }
@@ -3787,6 +4566,60 @@ namespace SnapPaste
             return bmp;
         }
 
+        // 枚举屏幕上可见的顶层窗口（按 Z 序从上到下），用于框选时整窗吸附
+        public static List<Rectangle> EnumTopWindows()
+        {
+            List<Rectangle> list = new List<Rectangle>();
+            Rectangle vs = SystemInformation.VirtualScreen;
+            int myPid = System.Diagnostics.Process.GetCurrentProcess().Id;
+            try
+            {
+                Native.EnumWindows(delegate(IntPtr h, IntPtr l)
+                {
+                    try
+                    {
+                        if (!Native.IsWindowVisible(h)) return true;
+                        if (Native.IsIconic(h)) return true;
+                        if (Native.GetAncestor(h, Native.GA_ROOT) != h) return true;
+                        int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
+                        if ((ex & Native.WS_EX_TOOLWINDOW) != 0) return true;
+                        if (Native.GetWindowTextLength(h) <= 0) return true;
+                        uint pid;
+                        Native.GetWindowThreadProcessId(h, out pid);
+                        if ((int)pid == myPid) return true;
+
+                        StringBuilder sb = new StringBuilder(96);
+                        Native.GetClassName(h, sb, sb.Capacity);
+                        string cls = sb.ToString();
+                        // 桌面、任务栏这些不算“窗口”
+                        if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd"
+                            || cls == "Shell_SecondaryTrayWnd" || cls == "NotifyIconOverflowWindow"
+                            || cls == "Windows.UI.Core.CoreWindow")
+                            return true;
+
+                        Native.RECT r;
+                        int hr = Native.DwmGetWindowAttribute(h, Native.DWMWA_EXTENDED_FRAME_BOUNDS,
+                            out r, Marshal.SizeOf(typeof(Native.RECT)));
+                        if (hr != 0)
+                        {
+                            if (!Native.GetWindowRect(h, out r)) return true;
+                        }
+                        Rectangle rc = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+                        rc.Intersect(vs);
+                        if (rc.Width < 40 || rc.Height < 30) return true;
+                        list.Add(rc);
+                    }
+                    catch { }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch (Exception ex)
+            {
+                TrayContext.Log("enum windows failed: " + ex.Message);
+            }
+            return list;
+        }
+
         public static Rectangle SelectRegion()
         {
             Rectangle vs = SystemInformation.VirtualScreen;
@@ -3796,7 +4629,10 @@ namespace SnapPaste
             Bitmap desk = null;
             try { desk = CaptureRect(vs); }
             catch (Exception ex) { TrayContext.Log("desk pre-capture failed: " + ex.Message); }
-            using (SnipOverlay f = new SnipOverlay(desk))
+            // 窗口矩形也必须在弹出遮罩之前取，否则遮罩自己会被算进去
+            List<Rectangle> wins = EnumTopWindows();
+            TrayContext.Log("select region: windows=" + wins.Count);
+            using (SnipOverlay f = new SnipOverlay(desk, wins))
             {
                 f.ShowDialog();
                 if (!f.Cancelled)
@@ -4449,6 +5285,7 @@ namespace SnapPaste
         Icon icon;
         ToolStripMenuItem miShot;
         ToolStripMenuItem miClip;
+        ToolStripMenuItem miDelay;
         ToolStripMenuItem miStartup;
         ToolStripMenuItem miHistory;
         bool busy;
@@ -4473,9 +5310,14 @@ namespace SnapPaste
 
             miShot = new ToolStripMenuItem("截屏", null, delegate { DoScreenshot(); });
             miClip = new ToolStripMenuItem("剪贴板图片存成文件", null, delegate { DoSaveClipboard(); });
+            miDelay = new ToolStripMenuItem("延时截图");
+            miDelay.DropDownItems.Add(new ToolStripMenuItem("3 秒后", null, delegate { DelayScreenshot(3); }));
+            miDelay.DropDownItems.Add(new ToolStripMenuItem("5 秒后", null, delegate { DelayScreenshot(5); }));
+            miDelay.DropDownItems.Add(new ToolStripMenuItem("10 秒后", null, delegate { DelayScreenshot(10); }));
             menu.Items.Add(new ToolStripMenuItem("设置", null, delegate { OpenSettings(); }));
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(miShot);
+            menu.Items.Add(miDelay);
             menu.Items.Add(miClip);
             miHistory = new ToolStripMenuItem("最近截图");
             menu.Items.Add(miHistory);
@@ -4623,6 +5465,37 @@ namespace SnapPaste
             {
                 busy = false;
             }
+        }
+
+        // 延时截图：先倒数，倒完再走正常框选流程
+        void DelayScreenshot(int sec)
+        {
+            if (busy) return;
+            busy = true;
+            bool go = false;
+            try
+            {
+                using (CountdownForm cd = new CountdownForm(sec))
+                {
+                    cd.ShowDialog();
+                    go = !cd.Cancelled;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("delay countdown failed: " + ex.ToString());
+            }
+            finally
+            {
+                busy = false;
+            }
+            if (!go)
+            {
+                Log("delay capture cancelled (" + sec + "s)");
+                return;
+            }
+            Log("delay capture go after " + sec + "s");
+            DoScreenshot();
         }
 
         void DoSaveClipboard()
@@ -4958,6 +5831,44 @@ namespace SnapPaste
             return b;
         }
 
+        // 框选 -> 截图 -> 编辑器 -> 保存，命令行与延时截图共用的流程
+        static void CaptureCli(Config c)
+        {
+            Rectangle r = Engine.SelectRegion();
+            if (r.Width < 2 || r.Height < 2)
+            {
+                TrayContext.Log("cli capture cancelled");
+                return;
+            }
+            Thread.Sleep(140);
+            using (Bitmap shot = Engine.CaptureRect(r))
+            {
+                if (c.showEditor)
+                {
+                    using (EditorForm ed = new EditorForm(shot, r))
+                    {
+                        ed.AppConfig = c;
+                        ed.ShowDialog();
+                        if (!ed.Cancelled && ed.Output != null)
+                        {
+                            using (Bitmap o = ed.Output)
+                            {
+                                string p = Engine.SaveImage(c, o);
+                                if (c.copyFileToClipboard) Engine.PutOnClipboard(new Bitmap(o), p);
+                                TrayContext.Log("cli capture saved: " + p);
+                            }
+                        }
+                        else TrayContext.Log("cli capture cancelled in editor");
+                    }
+                }
+                else
+                {
+                    string p = Engine.SaveImage(c, shot);
+                    TrayContext.Log("cli capture saved: " + p);
+                }
+            }
+        }
+
         [STAThread]
         static void Main(string[] args)
         {
@@ -5043,42 +5954,31 @@ namespace SnapPaste
                 }
                 return;
             }
+            if (mode == "--delay")
+            {
+                // 自测/脚本用：先倒计时 N 秒，再走正常框选流程
+                int sec = 5;
+                if (args.Length > 1) { int tmp; if (int.TryParse(args[1], out tmp)) sec = Math.Max(1, Math.Min(60, tmp)); }
+                Config c = Config.Load(cfgPath);
+                bool go = false;
+                using (CountdownForm cd = new CountdownForm(sec))
+                {
+                    cd.ShowDialog();
+                    go = !cd.Cancelled;
+                }
+                if (!go)
+                {
+                    TrayContext.Log("cli delay cancelled");
+                    return;
+                }
+                TrayContext.Log("cli delay done after " + sec + "s, starting capture");
+                CaptureCli(c);
+                return;
+            }
             if (mode == "--capture")
             {
                 Config c = Config.Load(cfgPath);
-                Rectangle r = Engine.SelectRegion();
-                if (r.Width < 2 || r.Height < 2)
-                {
-                    TrayContext.Log("cli capture cancelled");
-                    return;
-                }
-                Thread.Sleep(140);
-                using (Bitmap shot = Engine.CaptureRect(r))
-                {
-                    if (c.showEditor)
-                    {
-                        using (EditorForm ed = new EditorForm(shot, r))
-                        {
-                            ed.AppConfig = c;
-                            ed.ShowDialog();
-                            if (!ed.Cancelled && ed.Output != null)
-                            {
-                                using (Bitmap o = ed.Output)
-                                {
-                                    string p = Engine.SaveImage(c, o);
-                                    if (c.copyFileToClipboard) Engine.PutOnClipboard(new Bitmap(o), p);
-                                    TrayContext.Log("cli capture saved: " + p);
-                                }
-                            }
-                            else TrayContext.Log("cli capture cancelled in editor");
-                        }
-                    }
-                    else
-                    {
-                        string p = Engine.SaveImage(c, shot);
-                        TrayContext.Log("cli capture saved: " + p);
-                    }
-                }
+                CaptureCli(c);
                 return;
             }
             if (mode == "--capture-full")
@@ -5407,6 +6307,138 @@ namespace SnapPaste
                             grab.Save(p, ImageFormat.Png);
                             TrayContext.Log("mag selftest: bounds=" + m.Bounds + " hot=" + hot + " saved=" + p);
                         }
+                    }
+                }
+                return;
+            }
+            if (mode == "--window-selftest")
+            {
+                List<Rectangle> wins = Engine.EnumTopWindows();
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < wins.Count && i < 5; i++) sb.Append(wins[i]).Append(" | ");
+                TrayContext.Log("window selftest: count=" + wins.Count + " first=" + sb.ToString());
+                if (wins.Count > 0)
+                {
+                    // 取第一个窗口的中心点做命中测试，应该命中它自己
+                    Rectangle w0 = wins[0];
+                    using (SnipOverlay o = new SnipOverlay(null, wins))
+                    {
+                        Rectangle vs = SystemInformation.VirtualScreen;
+                        Point inside = new Point(w0.Left - vs.Left + w0.Width / 2, w0.Top - vs.Top + w0.Height / 2);
+                        Rectangle hit = o.DebugHover(inside);
+                        TrayContext.Log("window selftest: hover hit=" + hit + " expect=" + new Rectangle(w0.Left - vs.Left, w0.Top - vs.Top, w0.Width, w0.Height));
+                    }
+                }
+                return;
+            }
+            if (mode == "--number-selftest")
+            {
+                string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                using (Bitmap shot = MakeDemoShot())
+                {
+                    CanvasBox cv = new CanvasBox(shot);
+                    cv.Ink = Color.FromArgb(255, 59, 48);
+                    cv.InkWidth = 4;
+                    cv.Tool = Tool.Number;
+                    cv.SimDown(new Point(120, 40));
+                    cv.SimUp(new Point(120, 40));
+                    cv.SimDown(new Point(300, 110));
+                    cv.SimUp(new Point(300, 110));
+                    cv.SimDown(new Point(500, 280));
+                    cv.SimUp(new Point(500, 280));
+                    using (Bitmap r = cv.Render())
+                    {
+                        string p = Path.Combine(dir, "效果_序号.png");
+                        r.Save(p, ImageFormat.Png);
+                        TrayContext.Log("number selftest: next=" + cv.NextNumber + " expect=4 saved=" + p);
+                    }
+                }
+                return;
+            }
+            if (mode == "--highlight-selftest")
+            {
+                string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                using (Bitmap shot = MakeDemoShot())
+                {
+                    CanvasBox cv = new CanvasBox(shot);
+                    cv.Ink = Color.FromArgb(255, 214, 0);
+                    cv.InkWidth = 4;
+                    cv.Tool = Tool.Highlight;
+                    cv.SimDown(new Point(22, 60));
+                    cv.SimMove(new Point(300, 66));
+                    cv.SimMove(new Point(560, 62));
+                    cv.SimUp(new Point(560, 62));
+                    cv.SimDown(new Point(22, 92));
+                    cv.SimMove(new Point(300, 96));
+                    cv.SimUp(new Point(300, 96));
+                    using (Bitmap r = cv.Render())
+                    {
+                        string p = Path.Combine(dir, "效果_高亮.png");
+                        r.Save(p, ImageFormat.Png);
+                        TrayContext.Log("highlight selftest: saved=" + p);
+                    }
+                }
+                return;
+            }
+            if (mode == "--picker-selftest")
+            {
+                string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                using (Bitmap shot = MakeDemoShot())
+                {
+                    CanvasBox cv = new CanvasBox(shot);
+                    // 取蓝框左上角那一像素
+                    cv.Tool = Tool.Picker;
+                    cv.SetPickPoint(new Point(430, 250));
+                    string hex = cv.PickTextAt(new Point(430, 250), false);
+                    string rgb = cv.PickTextAt(new Point(430, 250), true);
+                    using (Bitmap r = new Bitmap(cv.Image.Width, cv.Image.Height, PixelFormat.Format32bppArgb))
+                    {
+                        using (Graphics g = Graphics.FromImage(r))
+                        {
+                            g.DrawImageUnscaled(cv.Image, 0, 0);
+                            cv.DrawPickerHud(g);
+                        }
+                        string p = Path.Combine(dir, "效果_取色器.png");
+                        r.Save(p, ImageFormat.Png);
+                        TrayContext.Log("picker selftest: hex=" + hex + " rgb=" + rgb + " saved=" + p);
+                    }
+                }
+                return;
+            }
+            if (mode == "--tip-selftest")
+            {
+                string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                using (Bitmap canvasImg = new Bitmap(600, 400))
+                {
+                    using (EditorForm ed = new EditorForm(canvasImg, Rectangle.Empty, false))
+                    {
+                        ed.AppConfig = Config.Load(cfgPath);
+                        ToolbarForm bar = new ToolbarForm(ed);
+                        bar.Show();
+                        Application.DoEvents();
+                        Rectangle b = bar.Bounds;
+                        using (Form bg = new Form())
+                        {
+                            bg.FormBorderStyle = FormBorderStyle.None;
+                            bg.StartPosition = FormStartPosition.Manual;
+                            bg.BackColor = Color.FromArgb(237, 239, 242);
+                            bg.Bounds = new Rectangle(b.X - 12, b.Y - 12, b.Width + 24, b.Height + 104);
+                            bg.TopMost = true;
+                            bg.Show();
+                            bar.BringToFront();
+                            Application.DoEvents();
+                            bar.DebugTip("高亮笔", 4);
+                            Application.DoEvents();
+                            Thread.Sleep(350);
+                            Application.DoEvents();
+                            using (Bitmap grab = Engine.CaptureRect(bg.Bounds))
+                            {
+                                string p = Path.Combine(dir, "效果_按钮提示.png");
+                                grab.Save(p, ImageFormat.Png);
+                                TrayContext.Log("tip selftest: bar=" + b + " saved=" + p);
+                            }
+                        }
+                        bar.Close();
                     }
                 }
                 return;
