@@ -2367,6 +2367,14 @@ namespace SnapPaste
         TextAnno dragging;
         Point dragStart, dragOrigin;
 
+        ShapeAnno movingShape;        // 正在整体拖动的框线
+        Point moveStart, moveOrigA, moveOrigB;
+        bool movePushed;              // 真的动了才留撤销点，点一下只选中不占撤销栈
+
+        static ShapeAnno clipShape;   // 标注剪贴板：程序内共用，可以粘到别的截图里
+        static TextAnno clipText;
+        int pasteStep;                // 连续粘贴时错开一点，不会叠在一起
+
         Bitmap hlLayer;          // 高亮笔的半透明图层：拖动时画在这上面，松手才合进主图
         int nextNumber = 1;      // 序号标记的下一个编号
         Point pickPt;            // 取色器当前光标位置
@@ -2836,6 +2844,12 @@ namespace SnapPaste
                     drawing = false;
                     selected = hitShape;
                     selectedText = null;
+                    // 按住框线直接拖着走：整体移动，同时保持选中
+                    movingShape = hitShape;
+                    moveStart = p0;
+                    moveOrigA = hitShape.A;
+                    moveOrigB = hitShape.B;
+                    movePushed = false;
                     Cursor = Cursors.SizeAll;
                     TrayContext.Log("shape selected: " + hitShape.Kind + " rect=" + hitShape.Rect + " color=" + hitShape.Color.R + "," + hitShape.Color.G + "," + hitShape.Color.B + " w=" + hitShape.Width);
                     Invalidate();
@@ -2862,6 +2876,19 @@ namespace SnapPaste
                 int ny = dragOrigin.Y + (e.Y - dragStart.Y);
                 dragging.Pos = new Point(nx, ny);
                 Invalidate();
+                return;
+            }
+            if (movingShape != null && e.Button == MouseButtons.Left)
+            {
+                int dx = e.X - moveStart.X;
+                int dy = e.Y - moveStart.Y;
+                if (dx != 0 || dy != 0)
+                {
+                    if (!movePushed) { PushUndo(); movePushed = true; }   // 改动前留快照
+                    movingShape.A = new Point(moveOrigA.X + dx, moveOrigA.Y + dy);
+                    movingShape.B = new Point(moveOrigB.X + dx, moveOrigB.Y + dy);
+                    Invalidate();
+                }
                 return;
             }
             if (!drawing)
@@ -2912,6 +2939,17 @@ namespace SnapPaste
             {
                 dragging = null;
                 Cursor = Cursors.Cross;
+                Invalidate();
+                return;
+            }
+            if (movingShape != null)
+            {
+                ShapeAnno s = movingShape;
+                movingShape = null;
+                Cursor = Cursors.Cross;
+                if (movePushed)
+                    TrayContext.Log("shape moved: " + s.Kind + " rect=" + s.Rect + " delta="
+                        + (s.A.X - moveOrigA.X) + "," + (s.A.Y - moveOrigA.Y));
                 Invalidate();
                 return;
             }
@@ -3007,6 +3045,75 @@ namespace SnapPaste
             selected.Width = w;
             TrayContext.Log("shape rewidth: " + w);
             Invalidate();
+        }
+
+        // 复制选中的标注（框线或文字）到内部剪贴板；可以粘到别的截图里
+        public bool CopySelected()
+        {
+            if (selected != null)
+            {
+                clipShape = selected.Clone();
+                clipText = null;
+                pasteStep = 0;
+                TrayContext.Log("shape copied: " + selected.Kind + " rect=" + selected.Rect);
+                return true;
+            }
+            if (selectedText != null)
+            {
+                clipText = selectedText.Clone();
+                clipShape = null;
+                pasteStep = 0;
+                TrayContext.Log("text copied: " + selectedText.Text + " at " + selectedText.Pos);
+                return true;
+            }
+            return false;
+        }
+
+        public bool CanPaste { get { return clipShape != null || clipText != null; } }
+
+        // 粘贴标注：每次错开 12 像素，贴边时自动往回挪，保证整条框线还在图里
+        public bool PasteClip()
+        {
+            if (Image == null) return false;
+            if (clipShape == null && clipText == null) return false;
+            pasteStep++;
+            int off = 12 * pasteStep;
+            PushUndo();
+            if (clipShape != null)
+            {
+                ShapeAnno s = clipShape.Clone();
+                Rectangle b = s.Bounds;
+                int dx = Math.Max(-b.Left, Math.Min(off, Image.Width - b.Right));
+                int dy = Math.Max(-b.Top, Math.Min(off, Image.Height - b.Bottom));
+                s.A = new Point(s.A.X + dx, s.A.Y + dy);
+                s.B = new Point(s.B.X + dx, s.B.Y + dy);
+                shapes.Add(s);
+                selected = s;
+                selectedText = null;
+                TrayContext.Log("shape pasted: " + s.Kind + " rect=" + s.Rect + " count=" + shapes.Count);
+            }
+            else
+            {
+                TextAnno t = clipText.Clone();
+                int x = Math.Max(0, Math.Min(t.Pos.X + off, Math.Max(0, Image.Width - 24)));
+                int y = Math.Max(0, Math.Min(t.Pos.Y + off, Math.Max(0, Image.Height - 24)));
+                t.Pos = new Point(x, y);
+                texts.Add(t);
+                selectedText = t;
+                selected = null;
+                TrayContext.Log("text pasted: " + t.Text + " at " + t.Pos + " count=" + texts.Count);
+            }
+            Invalidate();
+            return true;
+        }
+
+        // 自测用：按下 → 拖 → 松开，返回拖动后的选中信息
+        public string DebugMoveShape(Point down, Point to)
+        {
+            OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, down.X, down.Y, 0));
+            OnMouseMove(new MouseEventArgs(MouseButtons.Left, 0, to.X, to.Y, 0));
+            OnMouseUp(new MouseEventArgs(MouseButtons.Left, 1, to.X, to.Y, 0));
+            return SelectedInfo;
         }
 
         public bool DeleteSelected()
@@ -5055,6 +5162,15 @@ namespace SnapPaste
             if (e.Control && e.KeyCode == Keys.Z) { DoUndo(); return; }
             if (e.Control && e.KeyCode == Keys.S) { SaveAs(); return; }
             if (e.Control && e.KeyCode == Keys.Enter) { Done(); return; }
+            // 复制 / 粘贴标注：选中了框线或文字才走这条路，没选中就留给默认处理
+            if (e.Control && e.KeyCode == Keys.C)
+            {
+                if (canvas.CopySelected()) { e.SuppressKeyPress = true; return; }
+            }
+            if (e.Control && e.KeyCode == Keys.V)
+            {
+                if (canvas.PasteClip()) { e.SuppressKeyPress = true; return; }
+            }
             if (e.KeyCode == Keys.Delete || e.KeyCode == Keys.Back)
             {
                 if (canvas.DeleteSelected()) { e.SuppressKeyPress = true; return; }
@@ -5853,7 +5969,7 @@ namespace SnapPaste
     class AboutForm : Form
     {
         public const string AppName = "SnapPaste · 截图快存";
-        public const string AppVersion = "v1.3.0";
+        public const string AppVersion = "v1.3.1";
         public const string RepoUrl = "https://github.com/penjw/snap-paste";
         public const string Author = "penjw";
 
@@ -5911,7 +6027,8 @@ namespace SnapPaste
             caps.Text = "主要功能\r\n"
                 + "· 框选截图（带放大镜、方向键微调、窗口自动识别、延时 3/5/10 秒）\r\n"
                 + "· 剪贴板里的图片一键落盘，之后 Ctrl+V 贴出来的就是文件\r\n"
-                + "· 标注：矩形、椭圆、箭头、画笔、高亮、马赛克、文字、序号、取色器（框线可再选中改色改粗细）\r\n"
+                + "· 标注：矩形、椭圆、箭头、画笔、高亮、马赛克、文字、序号、取色器\r\n"
+                + "　（框线可拖动挪位、可再选中改色改粗细、可复制粘贴）\r\n"
                 + "· 滚动长图自动拼接（可续拍、可重来、自动裁白边）、贴图对照、最近截图\r\n"
                 + "· 大模型识别文字 / 翻译，支持本机 ollama 离线跑";
             Controls.Add(caps);
@@ -7309,19 +7426,29 @@ namespace SnapPaste
                     cv.ApplyColor(Color.FromArgb(0, 190, 120));
                     cv.ApplyWidth(7);
                     string sel1 = cv.SelectedInfo;
+                    // 整体拖移：从 (60,100) 按住拖到 (90,140)，整条框线应该 +30,+40
+                    string sel2 = cv.DebugMoveShape(new Point(60, 100), new Point(90, 140));
+                    // 复制 + 粘贴：贴出来的框线错开 12 像素，不叠在原件上
+                    bool copied = cv.CopySelected();
+                    bool pasted = cv.PasteClip();
+                    cv.ApplyColor(Color.FromArgb(255, 138, 0));   // 贴出来的这份换个色，效果图里一眼能分开
+                    string sel3 = cv.SelectedInfo;
+                    int afterPaste = cv.ShapeCount;
                     using (Bitmap r = cv.RenderWithSelection())
                     {
                         string p = Path.Combine(dir, "效果_框线编辑.png");
                         r.Save(p, ImageFormat.Png);
                         TrayContext.Log("annot selftest: hit=" + hit + " count " + before + "->" + after
-                            + " sel0=[" + sel0 + "] sel1=[" + sel1 + "] saved=" + p);
+                            + " sel0=[" + sel0 + "] sel1=[" + sel1 + "] moved=[" + sel2 + "]"
+                            + " copy=" + copied + " paste=" + pasted + " pasted=[" + sel3 + "] count=" + afterPaste
+                            + " saved=" + p);
                     }
                     // 删除 + 撤销
                     bool del = cv.DeleteSelected();
                     int left = cv.ShapeCount;
                     cv.Undo();
                     int back = cv.ShapeCount;
-                    TrayContext.Log("annot selftest: delete=" + del + " left=" + left + " undo=" + back + " expect 2/1/2");
+                    TrayContext.Log("annot selftest: delete=" + del + " left=" + left + " undo=" + back + " expect 3/2/3");
 
                     // 走工具栏：选中框线后点色块 / 线宽点，应该改的是选中对象
                     using (Bitmap shot2 = MakeDemoShot())
@@ -7338,6 +7465,20 @@ namespace SnapPaste
                         bar.DebugClickWidth(2);       // 7 像素
                         string s2 = ed.Canvas.SelectedInfo;
                         TrayContext.Log("annot toolbar selftest: before=[" + s0 + "] after=[" + s2 + "]");
+
+                        // 文字同样能复制粘贴
+                        ed.Canvas.Tool = Tool.Text;
+                        ed.Canvas.SimDown(new Point(200, 330));
+                        ed.Canvas.SimText("复制粘贴文字 Test");
+                        ed.Canvas.SimUp(new Point(200, 330));
+                        Rectangle t0 = ed.Canvas.TextBoundsAt(0);
+                        ed.Canvas.SimDown(new Point(t0.Left + 20, t0.Top + 12));
+                        ed.Canvas.SimUp(new Point(t0.Left + 20, t0.Top + 12));
+                        bool tcopy = ed.Canvas.CopySelected();
+                        bool tpaste = ed.Canvas.PasteClip();
+                        Rectangle t1 = ed.Canvas.TextBoundsAt(1);
+                        TrayContext.Log("annot text selftest: copy=" + tcopy + " paste=" + tpaste
+                            + " count=" + ed.Canvas.TextCount + " first=" + t0 + " pasted=" + t1);
                         bar.Close();
                     }
                 }
